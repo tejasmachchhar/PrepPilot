@@ -1,0 +1,18 @@
+# Android / Gradle
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# Keystores and signing material
+*.jks
+*.keystore
+
+# Generated signing artefacts
+dist/*.idsig

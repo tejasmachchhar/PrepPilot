@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">PrepPilot</string>
+    <string name="notif_channel_reminders">Study reminders</string>
+    <string name="notif_channel_reminders_desc">Daily plan, revision and examination reminders</string>
+</resources>
