@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -551,10 +552,18 @@ private fun TodayPlanCard(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                Pill(
-                                    status.label,
-                                    color = if (status == BlockStatus.DONE) Semantic.done else MaterialTheme.colorScheme.secondary,
-                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (block.isRecovery) {
+                                        Pill("Recovery", color = MaterialTheme.colorScheme.tertiary)
+                                    }
+                                    Pill(
+                                        status.label,
+                                        color = if (status == BlockStatus.DONE) Semantic.done else MaterialTheme.colorScheme.secondary,
+                                    )
+                                }
                             }
                             if (status != BlockStatus.DONE) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -698,7 +707,8 @@ private fun QuickLogDialog(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 SelectField(
@@ -812,7 +822,13 @@ private fun FinishTimerDialog(
         onDismissRequest = onDismiss,
         title = { Text("Finish timer") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 InfoBanner(
                     "Elapsed: ${Dates.formatMinutes(elapsedMinutes)}. Adjust only if you want the logged time to differ from the timer.",
                     tone = BannerTone.INFO,

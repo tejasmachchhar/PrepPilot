@@ -2,18 +2,24 @@ package com.preppilot.app.ui.screens
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.preppilot.app.data.repo.AllSnapshotsLoad
 import com.preppilot.app.data.repo.PrepRepository
+import com.preppilot.app.data.repo.SnapshotLoad
 import com.preppilot.app.domain.CombinedOverview
 import com.preppilot.app.domain.Dates
 import com.preppilot.app.domain.PlanResult
 import com.preppilot.app.domain.ProjectOverview
 import com.preppilot.app.domain.ProjectSnapshot
 import com.preppilot.app.domain.ProgressEngine
+import com.preppilot.app.domain.RecoveryEngine
+import com.preppilot.app.domain.RecoveryPreview
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -33,27 +39,72 @@ class HomeViewModel(
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
 
-    val snapshot: StateFlow<ProjectSnapshot?> = repo.snapshot(projectId)
+    private val _retry = MutableStateFlow(0)
+
+    val snapshotLoad: StateFlow<SnapshotLoad> = repo
+        .snapshotLoads(projectId, _retry.map { Unit })
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SnapshotLoad())
+
+    val snapshot: StateFlow<ProjectSnapshot?> = snapshotLoad
+        .map { it.snapshot }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    val loadError: StateFlow<String?> = snapshotLoad
+        .map { it.error }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val overview: StateFlow<ProjectOverview?> = combine(snapshot, _today) { snap, day ->
         snap?.let { ProgressEngine.overview(it, day) }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    val allOverviews: StateFlow<List<ProjectOverview>> = combine(repo.allSnapshots(), _today) { snaps, day ->
-        snaps.map { ProgressEngine.overview(it, day) }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    /** Read-only weekly recovery status; null when the window is off. */
+    val recovery: StateFlow<RecoveryPreview?> = combine(snapshot, _today) { snap, day ->
+        snap?.let { RecoveryEngine.preview(it, day) }
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    private val allSnapshotsLoad: StateFlow<AllSnapshotsLoad> = repo
+        .allSnapshotsLoads(_retry.map { Unit })
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            AllSnapshotsLoad(),
+        )
+
+    val allError: StateFlow<String?> = allSnapshotsLoad
+        .map { it.error }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    val allOverviews: StateFlow<List<ProjectOverview>> =
+        combine(allSnapshotsLoad, _today) { load, day ->
+            load.snapshots.map { ProgressEngine.overview(it, day) }
+        }.flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val combined: StateFlow<CombinedOverview?> = allOverviews
         .map { buildCombined(it) }
+        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     fun refreshToday() {
         _today.value = Dates.today()
     }
 
+    fun retrySnapshot() {
+        _retry.value++
+    }
+
     fun clearMessage() {
         _message.value = null
+    }
+
+    fun dismissRecovery() {
+        viewModelScope.launch {
+            runCatching { repo.dismissRecovery(projectId) }
+                .onSuccess { _message.value = "Recovery postponed until tomorrow." }
+                .onFailure { _message.value = it.message ?: "Could not postpone recovery." }
+        }
     }
 
     fun generatePlan() {

@@ -48,6 +48,10 @@ class PlannerViewModel(
         _anchor.value = Dates.today()
     }
 
+    fun jumpToWeek(date: LocalDate) {
+        _anchor.value = date
+    }
+
     fun generatePlan() {
         if (_busy.value) return
         viewModelScope.launch {

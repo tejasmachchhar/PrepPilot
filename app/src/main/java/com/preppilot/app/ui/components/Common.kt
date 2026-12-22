@@ -351,6 +351,21 @@ fun LoadingState(message: String = "Loading…") {
 }
 
 @Composable
+fun LoadErrorState(
+    message: String,
+    onRetry: () -> Unit,
+    title: String = "Could not load this screen",
+) {
+    EmptyState(
+        icon = Icons.Filled.Warning,
+        title = title,
+        message = message,
+        actionLabel = "Retry",
+        onAction = onRetry,
+    )
+}
+
+@Composable
 fun ConfirmDialog(
     title: String,
     message: String,
@@ -460,8 +475,8 @@ fun NumberField(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
+@OptIn(ExperimentalMaterial3Api::class)
 fun DateField(
     label: String,
     date: LocalDate?,

@@ -2,8 +2,10 @@ package com.preppilot.app.domain
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
+import java.time.LocalDateTime
 
 class DatesTest {
 
@@ -41,5 +43,16 @@ class DatesTest {
         assertEquals(LocalDate.of(2026, 2, 3), Dates.parse("2026-02-03"))
         assertNull(Dates.parse("03/02/2026"))
         assertNull(Dates.parse(null))
+    }
+
+    @Test
+    fun fileStampIsFilesystemSafeAndSecondPrecise() {
+        val stamp = Dates.fileStamp(LocalDateTime.of(2026, 12, 12, 9, 5, 7))
+        assertEquals("2026-12-12_09-05-07", stamp)
+        assertTrue(stamp.matches(Regex("^[A-Za-z0-9._-]+$")))
+        assertTrue(
+            Dates.fileStamp(LocalDateTime.of(2026, 12, 12, 9, 5, 7)) !=
+                Dates.fileStamp(LocalDateTime.of(2026, 12, 12, 9, 5, 8)),
+        )
     }
 }

@@ -16,7 +16,7 @@ The app must work fully offline. All data stays in the local Room database. Remi
 ## 2. Non-functional requirements
 
 - Offline-first: no network permission required for core functionality.
-- Persistence: Room database, schema version 1, 26 entities, exported schema.
+- Persistence: Room database, schema version 5, 28 entities, exported schemas 1–5.
 - Architecture: Kotlin, Jetpack Compose, Material 3, MVVM, Room, Coroutines/Flow, Navigation Compose, DataStore, WorkManager.
 - Manual DI: AppContainer in PrepPilotApp; no Hilt.
 - Pure engines: capacity, planning, progress, mock calculations are plain Kotlin and unit-testable.
@@ -194,6 +194,8 @@ Read-only audit across configuration, dates, stages, syllabus, planning totals, 
 | Behind tolerance | 1 hour (absolute) |
 | Inactivity warning | 10 days |
 | Maximum daily study | 600 minutes |
+| Daily topic focus | 3 topics (configurable) |
+| Minimum study block | 45 minutes (configurable) |
 | Week starts | Monday |
 | Accuracy weak / strong | below 50% / from 75% |
 | Minimum questions for accuracy | 10 |

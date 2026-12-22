@@ -15,6 +15,7 @@ import com.preppilot.app.data.db.TopicMasteryProgressEntity
 import com.preppilot.app.data.db.WeeklyAvailabilityEntity
 import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import kotlin.math.abs
@@ -33,12 +34,63 @@ enum class Priority(val value: Int, val label: String) {
 }
 
 enum class ResourceType(val label: String) {
-    VIDEO("Video"),
-    PLAYLIST("Playlist"),
-    BOOK("Book"),
+    VIDEO("Video lecture"),
+    ONE_SHOT("One-shot lecture"),
+    PLAYLIST("Video playlist"),
+    LIVE_CLASS("Live class"),
+    TEXTBOOK("Textbook"),
+    EBOOK("E-book"),
     PDF("PDF"),
+    PDF_NOTES("PDF notes"),
+    HANDWRITTEN_NOTES("Handwritten notes"),
+    REFERENCE_BOOK("Reference book"),
+    FORMULA_SHEET("Formula sheet"),
+    MIND_MAP("Mind map"),
+    FLASHCARDS("Flashcards"),
+    QUESTION_BANK("Question bank"),
+    PYQ("Previous-year questions"),
+    PRACTICE_SET("Practice set"),
+    WORKSHEET("Worksheet"),
+    ASSIGNMENT("Assignment"),
+    MOCK_TEST("Mock test"),
+    AUDIO_LECTURE("Audio lecture"),
+    DOUBT_SESSION("Doubt-solving session"),
     NOTES("Notes"),
+    WEBSITE("Website"),
     OTHER("Other");
+
+    val isTimeBased: Boolean
+        get() = this in setOf(VIDEO, ONE_SHOT, PLAYLIST, LIVE_CLASS, AUDIO_LECTURE, DOUBT_SESSION)
+
+    val isPageBased: Boolean
+        get() = this in setOf(
+            EBOOK, PDF, PDF_NOTES, TEXTBOOK, REFERENCE_BOOK,
+            HANDWRITTEN_NOTES, FORMULA_SHEET, MIND_MAP, NOTES,
+        )
+
+    val isQuestionBased: Boolean
+        get() = this in setOf(QUESTION_BANK, PYQ, PRACTICE_SET, WORKSHEET, ASSIGNMENT, MOCK_TEST)
+
+    val isCardBased: Boolean
+        get() = this == FLASHCARDS
+
+    val progressUnit: String
+        get() = when {
+            isTimeBased -> "minutes"
+            isPageBased -> "pages"
+            isQuestionBased -> "questions"
+            isCardBased -> "cards"
+            else -> "items"
+        }
+
+    val totalUnitLabel: String
+        get() = when {
+            isTimeBased -> "Total minutes"
+            isPageBased -> "Total pages"
+            isQuestionBased -> "Total questions"
+            isCardBased -> "Total cards"
+            else -> "Total items (optional)"
+        }
 
     companion object {
         fun from(value: String): ResourceType = entries.firstOrNull { it.name == value } ?: OTHER
@@ -199,6 +251,24 @@ data class PlanResult(
     val weeks: List<WeekAllocation>,
     val feasibility: FeasibilityReport,
     val warnings: List<String>,
+    /** Null when weekly recovery is off for this project. */
+    val recovery: RecoverySummary? = null,
+)
+
+data class RecoveryWeekSummary(
+    val weekStart: LocalDate,
+    val reservedMinutes: Int,
+    val contentMinutes: Int,
+    val windowDates: List<LocalDate>,
+)
+
+data class RecoverySummary(
+    val enabled: Boolean,
+    val mode: String,
+    val reservePct: Double,
+    val reservedMinutes: Int,
+    val contentMinutes: Int,
+    val weeks: List<RecoveryWeekSummary>,
 )
 
 data class MasterySummary(
@@ -333,12 +403,16 @@ data class MockScore(
 /** Date helpers used across engines and UI. */
 object Dates {
     private val iso = DateTimeFormatter.ISO_LOCAL_DATE
+    private val fileStampFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss")
 
     fun parse(value: String?): LocalDate? = runCatching { value?.let(LocalDate::parse) }.getOrNull()
     fun format(date: LocalDate): String = date.format(iso)
     fun today(): LocalDate = LocalDate.now()
     fun pretty(date: LocalDate, pattern: String = "dd MMM yyyy"): String =
         runCatching { date.format(DateTimeFormatter.ofPattern(pattern)) }.getOrDefault(date.toString())
+
+    /** Filesystem-safe stamp so repeated exports never overwrite each other. */
+    fun fileStamp(at: LocalDateTime = LocalDateTime.now()): String = at.format(fileStampFormat)
 
     fun weekStart(date: LocalDate, weekStartDay: Int = DayOfWeek.MONDAY.value): LocalDate {
         val target = if (weekStartDay in 1..7) weekStartDay else DayOfWeek.MONDAY.value

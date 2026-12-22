@@ -166,7 +166,7 @@ fun BackupScreen(appVm: AppViewModel, onBack: () -> Unit) {
                         )
                         Spacer(Modifier.height(12.dp))
                         Button(
-                            onClick = { jsonExport.launch("preppilot-backup-${Dates.format(Dates.today())}.json") },
+                            onClick = { jsonExport.launch("preppilot-backup-${Dates.fileStamp()}.json") },
                             enabled = !busy,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -190,7 +190,7 @@ fun BackupScreen(appVm: AppViewModel, onBack: () -> Unit) {
                     SectionCard(title = "Spreadsheet exports", subtitle = "For your own analysis") {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
-                                onClick = { sessionsExport.launch("preppilot-sessions-${Dates.format(Dates.today())}.csv") },
+                                onClick = { sessionsExport.launch("preppilot-sessions-${Dates.fileStamp()}.csv") },
                                 enabled = !busy,
                                 modifier = Modifier.weight(1f),
                             ) {
@@ -199,7 +199,7 @@ fun BackupScreen(appVm: AppViewModel, onBack: () -> Unit) {
                                 Text("Sessions CSV")
                             }
                             OutlinedButton(
-                                onClick = { syllabusExport.launch("preppilot-syllabus-${Dates.format(Dates.today())}.csv") },
+                                onClick = { syllabusExport.launch("preppilot-syllabus-${Dates.fileStamp()}.csv") },
                                 enabled = !busy,
                                 modifier = Modifier.weight(1f),
                             ) {

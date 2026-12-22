@@ -3,6 +3,7 @@ package com.preppilot.app.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
@@ -16,11 +17,13 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -28,11 +31,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavType
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.preppilot.app.data.repo.NewProjectDraft
+import com.preppilot.app.domain.Dates
+import com.preppilot.app.domain.syllabusimport.ImportMode
 import com.preppilot.app.ui.components.LoadingState
 import com.preppilot.app.ui.viewModelFactory
 import com.preppilot.app.ui.screens.AvailabilityScreen
@@ -41,14 +49,16 @@ import com.preppilot.app.ui.screens.HomeScreen
 import com.preppilot.app.ui.screens.InsightsScreen
 import com.preppilot.app.ui.screens.IntegrityScreen
 import com.preppilot.app.ui.screens.PlannerScreen
+import com.preppilot.app.ui.screens.RecoveryScreen
 import com.preppilot.app.ui.screens.SettingsScreen
 import com.preppilot.app.ui.screens.StudyScreen
-import com.preppilot.app.ui.screens.SyllabusImportScreen
+import com.preppilot.app.ui.screens.ImportWizardScreen
 import com.preppilot.app.ui.screens.SyllabusScreen
 import com.preppilot.app.ui.screens.TopicScreen
 import com.preppilot.app.ui.screens.WelcomeScreen
 import com.preppilot.app.ui.screens.WizardScreen
 import com.preppilot.app.ui.screens.WizardViewModel
+import kotlinx.coroutines.launch
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector)
 
@@ -69,6 +79,12 @@ fun PrepPilotRoot(appVm: AppViewModel) {
     var wizardProjectId by rememberSaveable { mutableLongStateOf(0L) }
     var wizardStep by rememberSaveable { mutableIntStateOf(1) }
     var showStandaloneBackup by rememberSaveable { mutableStateOf(false) }
+    /** Import/wizard flows can finish before the NavHost exists. */
+    var pendingDestination by rememberSaveable { mutableStateOf<String?>(null) }
+    /** Project created from Welcome so the AI reply has somewhere to land. */
+    var aiShellProjectId by rememberSaveable { mutableLongStateOf(0L) }
+    var showAiImport by rememberSaveable { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     val openNewProject = {
         wizardProjectId = 0L
@@ -87,16 +103,49 @@ fun PrepPilotRoot(appVm: AppViewModel) {
         showWizard = true
     }
 
+    val finishAiImport: (Boolean) -> Unit = { openPlanner ->
+        val id = aiShellProjectId
+        showAiImport = false
+        aiShellProjectId = 0L
+        if (id > 0L) {
+            scope.launch {
+                val discarded = appVm.repository.discardImportShell(id)
+                if (!discarded) {
+                    appVm.selectProject(id)
+                    pendingDestination = if (openPlanner) "planner" else "home"
+                }
+            }
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         if (projects.isEmpty()) {
             WelcomeScreen(
                 onStartSetup = openNewProject,
                 onRestoreBackup = { showStandaloneBackup = true },
+                onImportWithAi = { examName, examDate ->
+                    val today = Dates.today()
+                    val name = examName.trim().ifBlank { "My exam" }
+                    appVm.createProject(
+                        NewProjectDraft(
+                            name = name,
+                            examName = name,
+                            startDate = today,
+                            endDate = if (examDate.isBefore(today)) today.plusWeeks(12) else examDate,
+                            onboardingStep = 0,
+                        ),
+                    ) { id ->
+                        aiShellProjectId = id
+                        showAiImport = true
+                    }
+                },
             )
         } else {
             MainScaffold(
                 appVm = appVm,
                 nav = nav,
+                pendingDestination = pendingDestination,
+                onDestinationHandled = { pendingDestination = null },
                 onNewProject = openNewProject,
                 onContinueSetup = continueSetup,
                 onEditSetup = editSetup,
@@ -107,6 +156,17 @@ fun PrepPilotRoot(appVm: AppViewModel) {
             BackupScreen(
                 appVm = appVm,
                 onBack = { showStandaloneBackup = false },
+            )
+        }
+
+        if (showAiImport && aiShellProjectId > 0L) {
+            ImportWizardScreen(
+                appVm = appVm,
+                projectId = aiShellProjectId,
+                modeArg = ImportMode.INITIAL.name,
+                sessionIdArg = null,
+                onBack = { finishAiImport(false) },
+                onOpenPlanner = { finishAiImport(true) },
             )
         }
 
@@ -121,10 +181,9 @@ fun PrepPilotRoot(appVm: AppViewModel) {
                 onExit = { showWizard = false },
                 onFinished = {
                     showWizard = false
-                    wizardVm.projectId.value?.let { id -> appVm.selectProject(id) }
-                    nav.navigate("home") {
-                        popUpTo(nav.graph.findStartDestination().id) { inclusive = false }
-                        launchSingleTop = true
+                    wizardVm.projectId.value?.let { id ->
+                        appVm.selectProject(id)
+                        pendingDestination = "home"
                     }
                 },
             )
@@ -132,25 +191,48 @@ fun PrepPilotRoot(appVm: AppViewModel) {
     }
 }
 
+/** Keeps the NavHost composed while the selected project is still resolving. */
+@Composable
+private fun ProjectGate(projectId: Long?, content: @Composable (Long) -> Unit) {
+    if (projectId == null) {
+        Box(Modifier.fillMaxSize()) { LoadingState() }
+    } else {
+        content(projectId)
+    }
+}
+
 @Composable
 private fun MainScaffold(
     appVm: AppViewModel,
     nav: NavHostController,
+    pendingDestination: String?,
+    onDestinationHandled: () -> Unit,
     onNewProject: () -> Unit,
     onContinueSetup: (Long) -> Unit,
     onEditSetup: (Long) -> Unit,
 ) {
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route
-    val showBar = TABS.any { it.route == route }
+    val graphReady = backStack != null
     val selected by appVm.selectedProject.collectAsStateWithLifecycle()
     val projectId = selected?.id
+    val showBar = graphReady && projectId != null && TABS.any { it.route == route }
+
+    LaunchedEffect(pendingDestination, projectId, graphReady) {
+        val destination = pendingDestination ?: return@LaunchedEffect
+        if (projectId == null || !graphReady) return@LaunchedEffect
+        nav.navigate(destination) {
+            popUpTo("home") { inclusive = false }
+            launchSingleTop = true
+        }
+        onDestinationHandled()
+    }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             if (showBar) {
-                NavigationBar {
+                NavigationBar(modifier = Modifier.imePadding()) {
                     TABS.forEach { tab ->
                         NavigationBarItem(
                             selected = route == tab.route,
@@ -169,93 +251,159 @@ private fun MainScaffold(
             }
         },
     ) { padding ->
-        if (projectId == null) {
-            Box(Modifier.fillMaxSize().padding(padding)) { LoadingState() }
-            return@Scaffold
-        }
         NavHost(
             navController = nav,
             startDestination = "home",
             modifier = Modifier.fillMaxSize().padding(padding),
         ) {
             composable("home") {
-                HomeScreen(
-                    appVm = appVm,
-                    projectId = projectId,
-                    onOpenSettings = { nav.navigate("settings") },
-                    onOpenPlanner = { nav.navigate("planner") },
-                    onOpenStudy = { nav.navigate("study") },
-                    onOpenSyllabus = { nav.navigate("syllabus") },
-                    onOpenInsights = { nav.navigate("insights") },
-                    onOpenTopic = { nav.navigate("topic/$it") },
-                    onContinueSetup = onContinueSetup,
-                    onNewProject = onNewProject,
-                )
+                ProjectGate(projectId) { id ->
+                    HomeScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        onOpenSettings = { nav.navigate("settings") },
+                        onOpenPlanner = { nav.navigate("planner") },
+                        onOpenStudy = { nav.navigate("study") },
+                        onOpenSyllabus = { nav.navigate("syllabus") },
+                        onOpenInsights = { nav.navigate("insights") },
+                        onOpenTopic = { nav.navigate("topic/$it") },
+                        onContinueSetup = onContinueSetup,
+                        onNewProject = onNewProject,
+                        onOpenRecovery = { nav.navigate("recovery") },
+                        onAddMaterials = {
+                            nav.navigate("import/$id?mode=MATERIALS_ONLY&sessionId=-1")
+                        },
+                    )
+                }
             }
             composable("planner") {
-                PlannerScreen(appVm = appVm, projectId = projectId)
+                ProjectGate(projectId) { id ->
+                    PlannerScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        onOpenRecovery = { nav.navigate("recovery") },
+                    )
+                }
             }
             composable("study") {
-                StudyScreen(appVm = appVm, projectId = projectId, onOpenPlanner = { nav.navigate("planner") })
+                ProjectGate(projectId) { id ->
+                    StudyScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        onOpenPlanner = { nav.navigate("planner") },
+                    )
+                }
             }
             composable("syllabus") {
-                SyllabusScreen(
-                    appVm = appVm,
-                    projectId = projectId,
-                    onOpenTopic = { nav.navigate("topic/$it") },
-                    onImportSyllabus = { nav.navigate("syllabusImport/$projectId") },
-                )
+                ProjectGate(projectId) { id ->
+                    SyllabusScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        onOpenTopic = { nav.navigate("topic/$it") },
+                        onImportSyllabus = { mode ->
+                            nav.navigate("import/$id?mode=$mode")
+                        },
+                    )
+                }
             }
-            composable("syllabusImport/{projectId}") { entry ->
-                val importProjectId = entry.arguments?.getString("projectId")?.toLongOrNull() ?: projectId
-                SyllabusImportScreen(
-                    appVm = appVm,
-                    projectId = importProjectId,
-                    onBack = { nav.popBackStack() },
-                    onOpenPlanner = { nav.navigate("planner") },
-                )
+            composable(
+                route = "import/{projectId}?mode={mode}&sessionId={sessionId}",
+                arguments = listOf(
+                    navArgument("projectId") { type = NavType.LongType },
+                    navArgument("mode") {
+                        type = NavType.StringType
+                        defaultValue = "INITIAL"
+                    },
+                    navArgument("sessionId") {
+                        type = NavType.StringType
+                        defaultValue = "-1"
+                    },
+                ),
+            ) { entry ->
+                val importProjectId = entry.arguments?.getLong("projectId")
+                    ?.takeIf { it > 0 }
+                    ?: projectId
+                ProjectGate(importProjectId) { id ->
+                    ImportWizardScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        modeArg = entry.arguments?.getString("mode"),
+                        sessionIdArg = entry.arguments?.getString("sessionId"),
+                        onBack = { nav.popBackStack() },
+                        onOpenPlanner = { nav.navigate("planner") },
+                        onAddMaterials = {
+                            nav.navigate(
+                                "import/$id?mode=MATERIALS_ONLY&sessionId=-1",
+                            ) {
+                                popUpTo("import/{projectId}?mode={mode}&sessionId={sessionId}") {
+                                    inclusive = true
+                                }
+                            }
+                        },
+                    )
+                }
             }
             composable("insights") {
-                InsightsScreen(appVm = appVm, projectId = projectId)
+                ProjectGate(projectId) { id ->
+                    InsightsScreen(appVm = appVm, projectId = id)
+                }
             }
             composable("settings") {
-                SettingsScreen(
-                    appVm = appVm,
-                    projectId = projectId,
-                    onBack = { nav.popBackStack() },
-                    onOpenBackup = { nav.navigate("backup") },
-                    onOpenAvailability = { nav.navigate("availability") },
-                    onOpenIntegrity = { nav.navigate("integrity") },
-                    onOpenPlanner = { nav.navigate("planner") },
-                    onEditSetup = { onEditSetup(projectId) },
-                )
+                ProjectGate(projectId) { id ->
+                    SettingsScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        onBack = { nav.popBackStack() },
+                        onOpenBackup = { nav.navigate("backup") },
+                        onOpenAvailability = { nav.navigate("availability") },
+                        onOpenIntegrity = { nav.navigate("integrity") },
+                        onOpenPlanner = { nav.navigate("planner") },
+                        onEditSetup = { onEditSetup(id) },
+                    )
+                }
             }
             composable("backup") {
                 BackupScreen(appVm = appVm, onBack = { nav.popBackStack() })
             }
             composable("integrity") {
-                IntegrityScreen(
-                    appVm = appVm,
-                    projectId = projectId,
-                    onBack = { nav.popBackStack() },
-                )
+                ProjectGate(projectId) { id ->
+                    IntegrityScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        onBack = { nav.popBackStack() },
+                    )
+                }
             }
             composable("availability") {
-                AvailabilityScreen(
-                    appVm = appVm,
-                    projectId = projectId,
-                    onBack = { nav.popBackStack() },
-                )
+                ProjectGate(projectId) { id ->
+                    AvailabilityScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        onBack = { nav.popBackStack() },
+                    )
+                }
+            }
+            composable("recovery") {
+                ProjectGate(projectId) { id ->
+                    RecoveryScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        onBack = { nav.popBackStack() },
+                        onOpenPlanner = { nav.navigate("planner") },
+                    )
+                }
             }
             composable("topic/{topicId}") { entry ->
                 val topicId = entry.arguments?.getString("topicId")?.toLongOrNull() ?: 0L
-                TopicScreen(
-                    appVm = appVm,
-                    projectId = projectId,
-                    topicId = topicId,
-                    onBack = { nav.popBackStack() },
-                    onDeleted = { nav.popBackStack() },
-                )
+                ProjectGate(projectId) { id ->
+                    TopicScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        topicId = topicId,
+                        onBack = { nav.popBackStack() },
+                        onDeleted = { nav.popBackStack() },
+                    )
+                }
             }
         }
     }

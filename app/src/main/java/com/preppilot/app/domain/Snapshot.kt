@@ -24,7 +24,9 @@ import com.preppilot.app.data.db.TopicMasteryProgressEntity
 import com.preppilot.app.data.db.TopicWeeklyAllocationEntity
 import com.preppilot.app.data.db.VideoItemEntity
 import com.preppilot.app.data.db.WeeklyAvailabilityEntity
+import com.preppilot.app.data.db.WeeklyReviewEntity
 import com.preppilot.app.data.db.WeeklyStudyPlanEntity
+import com.preppilot.app.data.db.RecoveryShieldEventEntity
 
 /** An immutable read model for one project, loaded in a single database pass. */
 data class ProjectSnapshot(
@@ -53,18 +55,30 @@ data class ProjectSnapshot(
     val activityTypes: List<ActivityTypeEntity> = emptyList(),
     val syllabusSources: List<com.preppilot.app.data.db.SyllabusSourceEntity> = emptyList(),
     val syllabusImports: List<com.preppilot.app.data.db.SyllabusImportEntity> = emptyList(),
+    val reviews: List<WeeklyReviewEntity> = emptyList(),
+    val shieldEvents: List<RecoveryShieldEventEntity> = emptyList(),
     val settings: AppSettingsEntity = AppSettingsEntity(),
     val syncMetadata: SyncMetadataEntity? = null,
     val loaded: Boolean = true,
 ) {
-    val activeTopics: List<TopicEntity> get() = topics.filter { it.isActive && it.deletedAt == null }
-    val activeSubjects: List<SubjectEntity> get() = subjects.filter { it.isActive }
+    val activeTopics: List<TopicEntity> by lazy(LazyThreadSafetyMode.NONE) {
+        topics.filter { it.isActive && it.deletedAt == null }
+    }
+    val activeSubjects: List<SubjectEntity> by lazy(LazyThreadSafetyMode.NONE) {
+        subjects.filter { it.isActive }
+    }
 
-    fun topic(id: Long?): TopicEntity? = topics.firstOrNull { it.id == id }
-    fun subject(id: Long?): SubjectEntity? = subjects.firstOrNull { it.id == id }
-    fun phase(id: Long?): ExamPhaseEntity? = phases.firstOrNull { it.id == id }
-    fun activityType(id: Long?): ActivityTypeEntity? = activityTypes.firstOrNull { it.id == id }
-    fun resource(id: Long?): StudyResourceEntity? = resources.firstOrNull { it.id == id }
+    private val topicsById by lazy(LazyThreadSafetyMode.NONE) { topics.associateBy { it.id } }
+    private val subjectsById by lazy(LazyThreadSafetyMode.NONE) { subjects.associateBy { it.id } }
+    private val phasesById by lazy(LazyThreadSafetyMode.NONE) { phases.associateBy { it.id } }
+    private val activityTypesById by lazy(LazyThreadSafetyMode.NONE) { activityTypes.associateBy { it.id } }
+    private val resourcesById by lazy(LazyThreadSafetyMode.NONE) { resources.associateBy { it.id } }
+
+    fun topic(id: Long?): TopicEntity? = id?.let(topicsById::get)
+    fun subject(id: Long?): SubjectEntity? = id?.let(subjectsById::get)
+    fun phase(id: Long?): ExamPhaseEntity? = id?.let(phasesById::get)
+    fun activityType(id: Long?): ActivityTypeEntity? = id?.let(activityTypesById::get)
+    fun resource(id: Long?): StudyResourceEntity? = id?.let(resourcesById::get)
 
     fun categoryOf(activityTypeId: Long?): ActivityCategory {
         val type = activityType(activityTypeId) ?: activityTypes.firstOrNull { it.isBuiltIn && it.name.contains("Learning", true) }

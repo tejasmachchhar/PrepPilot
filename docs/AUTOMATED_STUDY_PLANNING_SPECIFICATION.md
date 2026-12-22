@@ -188,6 +188,30 @@ The existing capacity model remains authoritative:
 - Days off produce zero target.
 - Bonus time is reported separately and is not assumed unless configured.
 
+### 7.1 Recovery reserve (weekly recovery window)
+
+Implemented as an add-on layer; it does not change workload estimation,
+topic weighting, urgency or the learning/practice/revision split. See
+`docs/WEEKLY_RECOVERY_SPECIFICATION.md` for the full behaviour contract.
+
+- A project may reserve 5–25% (default 10%, step 1%) of each week's usable
+  capacity for catch-up, leaving `content + reserve = usable`. The window is
+  the last two days (`WEEKEND`), one off day, spread across the week
+  (`BALANCED`), or off. Recovery is part of the plan, not a failure.
+- New projects start with a `WEEKEND` window at 10%; projects created before
+  the feature keep recovery off until the person enables it in Availability.
+- Recovery blocks are marked `isRecovery`, locked against regeneration and
+  excluded from the reserve math so they are never double-subtracted. Only
+  non-recovery locked blocks reduce daily usable capacity.
+- Unfinished past blocks (minus logged coverage, with a 15-minute / 25% floor
+  and the topic's remaining estimate cap) form carry-over work. Accepting the
+  weekly review places it inside the window; overflow is reported in minutes
+  without deleting source rows or spilling automatically.
+- Clean weeks (no carry and ≥90% planned minutes completed) can roll one
+  recovery shield deterministically, capped at three, spent at most once per
+  target week. Without a shield the learner can still recover; the clean-week
+  streak restarts.
+
 The planner must continue to report:
 
 - Overload.

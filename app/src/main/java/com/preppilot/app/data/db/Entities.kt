@@ -35,6 +35,10 @@ data class ProjectEntity(
     /** 0..7; 7 means guided setup finished. */
     val onboardingStep: Int = 0,
     val planGeneratedAt: Long? = null,
+    /** Exam identity captured once, reused by incremental imports and prompts. */
+    val examAuthority: String? = null,
+    val targetPost: String? = null,
+    val notificationUrl: String? = null,
     val createdAt: Long,
     val updatedAt: Long,
 )
@@ -74,7 +78,7 @@ data class ExamPhaseEntity(
         childColumns = ["projectId"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("projectId")],
+    indices = [Index("projectId"), Index("projectId", "importedKey")],
 )
 data class SubjectEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -88,6 +92,12 @@ data class SubjectEntity(
     val orderIndex: Int = 0,
     val isActive: Boolean = true,
     val notes: String = "",
+    /** AI-provided notes; kept separate from the user's own [notes]. */
+    val importedNotes: String? = null,
+    /** Comma-separated canonical names of fields the user has edited. */
+    val userEditedFields: String = "",
+    /** MANUAL or IMPORTED. Only IMPORTED records may be archived by a full update. */
+    val origin: String = "MANUAL",
 )
 
 @Entity(
@@ -98,7 +108,7 @@ data class SubjectEntity(
         childColumns = ["subjectId"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("subjectId"), Index("projectId"), Index("phaseId")],
+    indices = [Index("subjectId"), Index("projectId"), Index("phaseId"), Index("projectId", "importedKey")],
 )
 data class TopicEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -124,6 +134,12 @@ data class TopicEntity(
     val isActive: Boolean = true,
     val deletedAt: Long? = null,
     val createdAt: Long = 0,
+    /** AI-provided notes; kept separate from the user's own [notes]. */
+    val importedNotes: String? = null,
+    /** Comma-separated canonical names of fields the user has edited. */
+    val userEditedFields: String = "",
+    /** MANUAL or IMPORTED. Only IMPORTED records may be archived by a full update. */
+    val origin: String = "MANUAL",
 )
 
 @Entity(
@@ -145,6 +161,8 @@ data class SubtopicEntity(
     val estimatedHours: Double = 0.0,
     val isCompleted: Boolean = false,
     val orderIndex: Int = 0,
+    val importedNotes: String? = null,
+    val userEditedFields: String = "",
 )
 
 @Entity(tableName = "mastery_templates")
@@ -207,7 +225,7 @@ data class TopicMasteryProgressEntity(
         childColumns = ["projectId"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("projectId"), Index("topicId"), Index("subjectId")],
+    indices = [Index("projectId"), Index("topicId"), Index("subjectId"), Index("projectId", "importedKey")],
 )
 data class StudyResourceEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -234,6 +252,19 @@ data class StudyResourceEntity(
     /** JSON: pdfUri, chapters, pageCount, etc. */
     val metadataJson: String = "{}",
     val createdAt: Long = 0,
+    /** Stable AI key from the interchange document; never user-visible. */
+    val importedKey: String? = null,
+    val importedNotes: String? = null,
+    /** JSON array of syllabus source imported keys. */
+    val sourceIdsJson: String? = null,
+    /** official / estimated / inferred / unknown / user_provided */
+    val provenance: String? = null,
+    /** high / medium / low */
+    val confidence: String? = null,
+    val userEditedFields: String = "",
+    /** MANUAL or IMPORTED. */
+    val origin: String = "MANUAL",
+    val lastImportedAt: Long? = null,
 )
 
 @Entity(
@@ -244,11 +275,12 @@ data class StudyResourceEntity(
         childColumns = ["resourceId"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("resourceId")],
+    indices = [Index("resourceId"), Index("importedKey")],
 )
 data class VideoItemEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val resourceId: Long,
+    val topicId: Long? = null,
     val title: String,
     val url: String? = null,
     val durationMinutes: Double = 0.0,
@@ -256,6 +288,7 @@ data class VideoItemEntity(
     val isCompleted: Boolean = false,
     val orderIndex: Int = 0,
     val lastWatchedAt: Long? = null,
+    val importedKey: String? = null,
 )
 
 @Entity(
@@ -304,6 +337,16 @@ data class AvailabilityProfileEntity(
     /** Bit mask Mon=1, Tue=2, Wed=4, Thu=8, Fri=16, Sat=32, Sun=64. */
     val shiftDaysMask: Int = 0,
     val updatedAt: Long = 0,
+    /**
+     * Weekly recovery window. New profiles default to on; the v6→v7 migration
+     * deliberately leaves existing profiles off so the change is opt-in.
+     */
+    val recoveryEnabled: Boolean = true,
+    /** WEEKEND / OFF_DAY / BALANCED / NONE */
+    val recoveryMode: String = "WEEKEND",
+    val recoveryReservePct: Double = 10.0,
+    /** 0 = last two days of the week; 1 = Monday ... 7 = Sunday. */
+    val recoveryDayOfWeek: Int = 0,
 )
 
 @Entity(
@@ -436,6 +479,71 @@ data class DailyPlanBlockEntity(
     val status: String = "PENDING",
     val isLocked: Boolean = false,
     val note: String = "",
+    val createdAt: Long = 0,
+    /** True when this block was created by a weekly recovery review. */
+    val isRecovery: Boolean = false,
+)
+
+@Entity(
+    tableName = "weekly_reviews",
+    foreignKeys = [ForeignKey(
+        entity = ProjectEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["projectId"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+    indices = [
+        Index("projectId"),
+        Index(value = ["projectId", "targetWeekStartDate"], unique = true),
+    ],
+)
+data class WeeklyReviewEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val projectId: Long,
+    /** Week being assessed (target - 7 days). */
+    val sourceWeekStartDate: String,
+    /** Week receiving recovery blocks. */
+    val targetWeekStartDate: String,
+    /** SETTLED / DISMISSED */
+    val status: String = "SETTLED",
+    val plannedMinutes: Int = 0,
+    val completedMinutes: Int = 0,
+    val carriedMinutes: Int = 0,
+    val placedMinutes: Int = 0,
+    val overflowMinutes: Int = 0,
+    val reservedMinutes: Int = 0,
+    val batches: Int = 0,
+    val shieldSpent: Boolean = false,
+    val shieldEarned: Boolean = false,
+    val streakAfter: Int = 0,
+    val clean: Boolean = false,
+    /** JSON array of {date,topicId,kind,minutes,sourceBlockId,batchAt}. */
+    val placementsJson: String = "[]",
+    val notes: String = "",
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+)
+
+@Entity(
+    tableName = "recovery_shield_events",
+    foreignKeys = [ForeignKey(
+        entity = ProjectEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["projectId"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+    indices = [
+        Index("projectId"),
+        Index(value = ["projectId", "type", "weekStartDate"], unique = true),
+    ],
+)
+data class RecoveryShieldEventEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val projectId: Long,
+    /** EARNED / SPENT */
+    val type: String,
+    val reason: String = "",
+    val weekStartDate: String,
     val createdAt: Long = 0,
 )
 
@@ -603,6 +711,10 @@ data class AppSettingsEntity(
     val revisionReminders: Boolean = true,
     val mockReminders: Boolean = true,
     val maxDailyMinutes: Int = 600,
+    /** Preferred number of distinct topics in one day. */
+    val dailyTopicFocusLimit: Int = 3,
+    /** Minimum meaningful study block in minutes. */
+    val minStudyBlockMinutes: Int = 45,
 )
 
 @Entity(tableName = "notification_records")
@@ -627,7 +739,10 @@ data class SyncMetadataEntity(
     val state: String = "LOCAL_ONLY",
 )
 
-@Entity(tableName = "syllabus_sources")
+@Entity(
+    tableName = "syllabus_sources",
+    indices = [Index("projectId"), Index("projectId", "importedKey")],
+)
 data class SyllabusSourceEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val projectId: Long,
@@ -655,5 +770,69 @@ data class SyllabusImportEntity(
     val warningCount: Int = 0,
     val errorCount: Int = 0,
     val notes: String = "",
+    /** INITIAL / FULL_UPDATE / MATERIALS_ONLY */
+    val mode: String = "INITIAL",
+    val sessionId: Long? = null,
+    val materialCount: Int = 0,
+    val createdCount: Int = 0,
+    val updatedCount: Int = 0,
+    val unchangedCount: Int = 0,
+    val skippedCount: Int = 0,
+    val supersededCount: Int = 0,
+    val promptTemplateId: String? = null,
+    val promptTemplateVersion: Int? = null,
+)
+
+/**
+ * One resumable AI-import wizard run. Drafts are intentionally **not** part of
+ * the JSON backup: they are transient, can be large (raw AI response) and lose
+ * meaning on another device. Committed imports are backed up instead.
+ */
+@Entity(
+    tableName = "import_sessions",
+    foreignKeys = [ForeignKey(
+        entity = ProjectEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["projectId"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+    indices = [Index("projectId"), Index("projectId", "status")],
+)
+data class ImportSessionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val projectId: Long,
+    /** INITIAL / FULL_UPDATE / MATERIALS_ONLY */
+    val mode: String = "INITIAL",
+    /** DRAFT / COMMITTED / DISCARDED */
+    val status: String = "DRAFT",
+    /** FORM / PROMPT / PASTE / REVIEW / DONE */
+    val step: String = "FORM",
+    val examName: String? = null,
+    val examAuthority: String? = null,
+    val postApplied: String? = null,
+    val examYear: String? = null,
+    val stageName: String? = null,
+    val examDate: String? = null,
+    val language: String? = null,
+    val notificationUrl: String? = null,
+    /** JSON array of {url, label, type}. */
+    val materialLinksJson: String? = null,
+    val additionalInstructions: String? = null,
+    val officialSourceAvailable: Boolean = false,
+    val hasNotificationText: Boolean = false,
+    val notificationText: String? = null,
+    val promptTemplateId: String? = null,
+    val promptTemplateVersion: Int? = null,
+    val generatedPrompt: String? = null,
+    val rawResponse: String? = null,
+    val documentJson: String? = null,
+    val originalDocumentJson: String? = null,
+    /** JSON object of decisionKey -> KEEP_CURRENT / USE_INCOMING. */
+    val decisionsJson: String? = null,
+    /** JSON array of validation/parse issues. */
+    val issuesJson: String? = null,
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+    val committedAt: Long? = null,
 )
 

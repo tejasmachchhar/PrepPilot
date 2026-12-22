@@ -165,7 +165,7 @@ after the configured number of days without study.
 
 ## 6. Storage and backup
 
-- Room database, schema version 1, 26 entities, exported schema in
+- Room database, schema version 5, 28 entities, exported schemas 1–5 in
   `app/schemas/`.
 - Dates are ISO `yyyy-MM-dd` strings; enums are stable string constants.
 - Settings and selected project persist in DataStore. The focus timer uses a
@@ -239,6 +239,8 @@ in the relevant editor:
 | Behind tolerance | 1 hour (absolute) |
 | Inactivity warning | 10 days |
 | Maximum daily study | 600 minutes |
+| Daily topic focus | 3 topics (configurable) |
+| Minimum study block | 45 minutes (configurable) |
 | Week starts | Monday |
 | Accuracy weak / strong | below 50% / from 75% |
 | Minimum questions for accuracy | 10 |

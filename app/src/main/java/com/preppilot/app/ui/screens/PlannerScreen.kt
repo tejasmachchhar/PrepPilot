@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -66,7 +67,11 @@ import com.preppilot.app.domain.BlockStatus
 import com.preppilot.app.domain.CapacityEngine
 import com.preppilot.app.domain.Dates
 import com.preppilot.app.domain.PlanKind
+import com.preppilot.app.domain.PlanningEngine
 import com.preppilot.app.domain.ProjectSnapshot
+import com.preppilot.app.domain.RecoveryEngine
+import com.preppilot.app.domain.RecoveryPolicy
+import com.preppilot.app.domain.RecoveryWindows
 import com.preppilot.app.ui.AppViewModel
 import com.preppilot.app.ui.components.BannerTone
 import com.preppilot.app.ui.components.ConfirmDialog
@@ -95,10 +100,15 @@ private data class BlockDraft(
     val minutes: String = "60",
     val kind: PlanKind = PlanKind.LEARNING,
     val label: String = "",
+    val recovery: Boolean = false,
 )
 
 @Composable
-fun PlannerScreen(appVm: AppViewModel, projectId: Long) {
+fun PlannerScreen(
+    appVm: AppViewModel,
+    projectId: Long,
+    onOpenRecovery: () -> Unit = {},
+) {
     val vm: PlannerViewModel = viewModel(
         key = "planner-$projectId",
         factory = viewModelFactory { PlannerViewModel(appVm.repository, projectId) },
@@ -144,6 +154,30 @@ fun PlannerScreen(appVm: AppViewModel, projectId: Long) {
             snap.settings.weekStartDay,
         )
     }
+    val pendingRecovery = remember(snapshot) {
+        snapshot?.let { RecoveryEngine.preview(it)?.hasWork } == true
+    }
+    val recoveryWindowMinutes = remember(snapshot, weekStart) {
+        val snap = snapshot ?: return@remember 0
+        val policy = RecoveryPolicy.from(snap.profile)
+        if (!policy.active) return@remember 0
+        val capacities = CapacityEngine.capacitiesForWindow(
+            snap.profile,
+            snap.weeklyAvailability,
+            snap.shifts,
+            snap.overrides,
+            com.preppilot.app.domain.DateWindow(weekStart, weekStart.plusDays(6)),
+        )
+        val usable = PlanningEngine.usableCapacity(capacities.values.toList(), snap.settings)
+        RecoveryWindows.forWeeks(
+            usableByDate = usable,
+            weekStartDay = snap.settings.weekStartDay.coerceIn(1, 7),
+            policy = policy,
+            projectStart = Dates.parse(snap.project.startDate),
+            projectEnd = Dates.parse(snap.project.endDate),
+            minBlockMinutes = snap.settings.minStudyBlockMinutes,
+        ).firstOrNull()?.windowMinutes ?: 0
+    }
     val weekPlanned = plannedByDay.values.sum()
     val weekActual = actualByDay.values.sum()
     val allocations = remember(snapshot, weekStart) {
@@ -170,6 +204,25 @@ fun PlannerScreen(appVm: AppViewModel, projectId: Long) {
                     Icon(Icons.Filled.MoreVert, contentDescription = "Plan options")
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Weekly recovery")
+                                if (pendingRecovery) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Box(
+                                        Modifier
+                                            .size(8.dp)
+                                            .background(Semantic.warning, CircleShape),
+                                    )
+                                }
+                            }
+                        },
+                        onClick = {
+                            menu = false
+                            onOpenRecovery()
+                        },
+                    )
                     DropdownMenuItem(
                         text = { Text("Regenerate from today") },
                         onClick = {
@@ -227,6 +280,7 @@ fun PlannerScreen(appVm: AppViewModel, projectId: Long) {
                             onPrev = { vm.shiftWeek(-1) },
                             onNext = { vm.shiftWeek(1) },
                             onToday = vm::goToToday,
+                            onJump = vm::jumpToWeek,
                         )
                     }
                     item {
@@ -235,6 +289,7 @@ fun PlannerScreen(appVm: AppViewModel, projectId: Long) {
                             capacityHours = weekCapacity?.totalHours ?: 0.0,
                             planExists = plan != null,
                             planGeneratedAt = project.planGeneratedAt,
+                            recoveryWindowMinutes = recoveryWindowMinutes,
                             busy = busy,
                             onGenerate = vm::generatePlan,
                         )
@@ -285,6 +340,7 @@ fun PlannerScreen(appVm: AppViewModel, projectId: Long) {
                                     minutes = block.plannedMinutes.toString(),
                                     kind = PlanKind.from(block.kind),
                                     label = block.label,
+                                    recovery = block.isRecovery,
                                 )
                             },
                             onStatus = vm::setStatus,
@@ -299,7 +355,7 @@ fun PlannerScreen(appVm: AppViewModel, projectId: Long) {
                     item {
                         InfoBanner(
                             title = "Planning does not rewrite history",
-                            text = "Completed blocks and logged sessions are preserved. Regenerating replaces only future pending blocks; locked blocks are carried forward.",
+                            text = "Completed blocks and logged sessions are preserved. Regenerating replaces only future pending blocks; locked blocks, including locked recovery blocks, are carried forward.",
                             tone = BannerTone.INFO,
                         )
                     }
@@ -359,6 +415,7 @@ private fun WeekNavigator(
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onToday: () -> Unit,
+    onJump: (LocalDate) -> Unit,
 ) {
     SectionCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -394,6 +451,8 @@ private fun WeekNavigator(
                 Pill("Past week")
             }
         }
+        Spacer(Modifier.height(6.dp))
+        DateField(label = "Jump to a week", date = weekStart, onDate = onJump)
     }
 }
 
@@ -403,6 +462,7 @@ private fun CapacityCard(
     capacityHours: Double,
     planExists: Boolean,
     planGeneratedAt: Long?,
+    recoveryWindowMinutes: Int,
     busy: Boolean,
     onGenerate: () -> Unit,
 ) {
@@ -413,6 +473,9 @@ private fun CapacityCard(
         subtitle = if (planExists) "Plan generated for this week" else "No generated plan for this week yet",
     ) {
         KeyValueRow("Study capacity", Dates.formatHours(capacityHours))
+        if (recoveryWindowMinutes > 0) {
+            KeyValueRow("Recovery window", Dates.formatMinutes(recoveryWindowMinutes))
+        }
         KeyValueRow("Scheduled this week", Dates.formatHours(plannedHours))
         KeyValueRow(
             if (over) "Over capacity" else "Unused capacity",
@@ -573,7 +636,15 @@ private fun BlockRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (block.isRecovery) {
+                        Spacer(Modifier.width(6.dp))
+                        Pill(
+                            "Recovery",
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
                     if (block.isLocked) {
+                        Spacer(Modifier.width(4.dp))
                         Icon(
                             Icons.Filled.Lock,
                             contentDescription = "Locked",
@@ -708,7 +779,7 @@ private fun BlockEditorDialog(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(rememberScrollState()).imePadding(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 DateField(label = "Date", date = date, onDate = { date = it })
@@ -742,6 +813,12 @@ private fun BlockEditorDialog(
                 )
                 if (error != null) {
                     Text(error!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                if (draft.recovery) {
+                    InfoBanner(
+                        "This block came from a weekly recovery. Unlocking lets a future regeneration replace it.",
+                        tone = BannerTone.INFO,
+                    )
                 }
                 if (topics.isEmpty()) {
                     InfoBanner(

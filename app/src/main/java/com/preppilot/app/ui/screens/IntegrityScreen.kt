@@ -108,7 +108,9 @@ fun IntegrityScreen(
                                 }
                                 Spacer(Modifier.height(10.dp))
                                 Text(
-                                    "PrepPilot checks totals, allocations, sessions, resources, mocks, mastery and availability. Anything uncertain is reported instead of being silently changed.",
+                                    "PrepPilot checks totals, allocations, sessions, resources, mocks, mastery and availability. " +
+                                        "Recovery checks are read-only too: they report minute mismatches, missing settlements " +
+                                        "and shield inconsistencies without changing blocks.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

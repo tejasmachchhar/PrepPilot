@@ -46,105 +46,211 @@ object ProgressEngine {
         topic: TopicEntity,
         snapshot: ProjectSnapshot,
         today: LocalDate = Dates.today(),
-    ): TopicProgress {
-        val sessions = snapshot.sessions.filter { it.topicId == topic.id && it.status != SessionStatus.SKIPPED.name }
-        val counted = sessions.filter { it.actualMinutes > 0 }
-        val learning = counted.filter { snapshot.categoryOf(it.activityTypeId).isLearning() }
-        val practice = counted.filter {
-            val c = snapshot.categoryOf(it.activityTypeId)
-            c == ActivityCategory.PRACTICE || c == ActivityCategory.TEST
-        }
-        val revision = counted.filter { snapshot.categoryOf(it.activityTypeId) == ActivityCategory.REVISION }
-        val other = counted.filter { snapshot.categoryOf(it.activityTypeId) == ActivityCategory.OTHER }
+    ): TopicProgress = ProgressIndex(snapshot, today).topicProgress(topic)
 
-        val actualMinutes = counted.sumOf { it.actualMinutes }
-        val learningMinutes = learning.sumOf { it.actualMinutes }
-        val practiceMinutes = practice.sumOf { it.actualMinutes }
-        val revisionMinutes = revision.sumOf { it.actualMinutes }
-        val otherMinutes = other.sumOf { it.actualMinutes }
-
-        val planned = max(0.0, topic.estimatedHours)
-        val learningRatio = snapshot.settings.learningRatio.coerceIn(0.0, 1.0)
-        val revisionShare = (snapshot.settings.revisionSharePct / 100.0).coerceIn(0.0, 1.0)
-        val learningTarget = planned * learningRatio
-        val nonLearning = planned * (1.0 - learningRatio)
-        val revisionTarget = nonLearning * revisionShare
-        val practiceTarget = nonLearning - revisionTarget
-
-        val expectedMinutes = snapshot.blocks
-            .filter { it.topicId == topic.id && Dates.parse(it.date)?.let { d -> !d.isAfter(today) } == true && it.status != BlockStatus.MOVED.name }
-            .sumOf { it.plannedMinutes }
-        val expectedHours = expectedMinutes / 60.0
-
-        val mastery = masteryFor(topic, snapshot)
-        val lastDate = counted.mapNotNull { Dates.parse(it.date) }.maxOrNull()
-        val daysSince = lastDate?.let { Dates.daysBetween(it, today) }
-        val toleranceMinutes = (snapshot.settings.behindToleranceHours.coerceAtLeast(0.0) * 60.0)
-        val remaining = max(0.0, planned - actualMinutes / 60.0)
-        val targetDate = Dates.parse(topic.targetCompletionDate) ?: Dates.parse(snapshot.project.endDate)
-        val overdue = remaining > 0.25 && targetDate != null && targetDate.isBefore(today)
-        val notYetDue = expectedMinutes <= 0 && actualMinutes == 0
-        val status = when {
-            mastery.isMastered -> ScheduleStatus.DONE
-            overdue -> ScheduleStatus.OVERDUE
-            notYetDue -> ScheduleStatus.NOT_YET_DUE
-            expectedMinutes > 0 && actualMinutes < expectedMinutes - toleranceMinutes -> ScheduleStatus.BEHIND
-            expectedMinutes > 0 && actualMinutes > expectedMinutes + toleranceMinutes -> ScheduleStatus.AHEAD
-            else -> ScheduleStatus.ON_TRACK
-        }
-
-        val attempted = counted.sumOf { it.questionsAttempted }
-        val correct = counted.sumOf { it.questionsCorrect }
-        val incorrect = counted.sumOf { it.questionsIncorrect }
-        val accuracy = if (attempted > 0) correct.toDouble() / attempted * 100.0 else null
-        val resourcePct = resourceCompletion(topic.id, snapshot)
-        val activity = daysSince?.let { it > snapshot.settings.inactivityDays } ?: false
-
-        return TopicProgress(
-            topicId = topic.id,
-            plannedHours = planned,
-            learningTarget = learningTarget,
-            practiceTarget = practiceTarget,
-            revisionTarget = revisionTarget,
-            actualHours = actualMinutes / 60.0,
-            actualLearningHours = learningMinutes / 60.0,
-            actualPracticeHours = practiceMinutes / 60.0,
-            actualRevisionHours = revisionMinutes / 60.0,
-            actualOtherHours = otherMinutes / 60.0,
-            extraHours = max(0.0, actualMinutes / 60.0 - planned),
-            completionPct = if (planned > 0) (actualMinutes / 60.0 / planned * 100.0).coerceAtMost(100.0) else 0.0,
-            expectedHoursToDate = expectedHours,
-            sessionsCount = sessions.size,
-            questionsAttempted = attempted,
-            questionsCorrect = correct,
-            questionsIncorrect = incorrect,
-            accuracyPct = accuracy,
-            lastStudiedDate = lastDate,
-            daysSinceLastStudy = daysSince,
-            mastery = mastery,
-            resourceCompletionPct = resourcePct,
-            status = status,
-            targetHoursMet = planned <= 0.0 || actualMinutes / 60.0 + 0.01 >= planned,
-            inactivityWarning = activity && !mastery.isMastered,
+    /**
+     * Per-snapshot indexes used by the overview. Building them once turns the
+     * per-topic scans in [topicProgress] into lookups, which keeps the syllabus
+     * overview off the jank path for large projects.
+     */
+    private class ProgressIndex(
+        private val snapshot: ProjectSnapshot,
+        private val today: LocalDate,
+    ) {
+        private data class SessionStats(
+            var sessionsCount: Int = 0,
+            var actualMinutes: Int = 0,
+            var learningMinutes: Int = 0,
+            var practiceMinutes: Int = 0,
+            var revisionMinutes: Int = 0,
+            var otherMinutes: Int = 0,
+            var attempted: Int = 0,
+            var correct: Int = 0,
+            var incorrect: Int = 0,
+            var lastDate: LocalDate? = null,
         )
+
+        private val sessionStatsByTopic: Map<Long, SessionStats> = buildMap {
+            snapshot.sessions.forEach { session ->
+                if (session.status == SessionStatus.SKIPPED.name) return@forEach
+                val stats = getOrPut(session.topicId) { SessionStats() }
+                stats.sessionsCount++
+                if (session.actualMinutes <= 0) return@forEach
+                stats.actualMinutes += session.actualMinutes
+                when (snapshot.categoryOf(session.activityTypeId)) {
+                    ActivityCategory.LEARNING,
+                    ActivityCategory.READING,
+                    -> stats.learningMinutes += session.actualMinutes
+                    ActivityCategory.PRACTICE,
+                    ActivityCategory.TEST,
+                    -> stats.practiceMinutes += session.actualMinutes
+                    ActivityCategory.REVISION -> stats.revisionMinutes += session.actualMinutes
+                    ActivityCategory.OTHER -> stats.otherMinutes += session.actualMinutes
+                }
+                stats.attempted += session.questionsAttempted
+                stats.correct += session.questionsCorrect
+                stats.incorrect += session.questionsIncorrect
+                val date = Dates.parse(session.date)
+                if (date != null && (stats.lastDate == null || date.isAfter(stats.lastDate))) {
+                    stats.lastDate = date
+                }
+            }
+        }
+
+        private val expectedMinutesByTopic: Map<Long, Int> = buildMap {
+            snapshot.blocks.forEach { block ->
+                val topicId = block.topicId ?: return@forEach
+                if (block.status == BlockStatus.MOVED.name) return@forEach
+                val date = Dates.parse(block.date) ?: return@forEach
+                if (date.isAfter(today)) return@forEach
+                put(topicId, (this[topicId] ?: 0) + block.plannedMinutes)
+            }
+        }
+
+        private val resourceCompletionByTopic: Map<Long, Double> = buildMap {
+            val totals = HashMap<Long, Double>()
+            val done = HashMap<Long, Double>()
+            snapshot.resources.forEach { resource ->
+                val topicId = resource.topicId ?: return@forEach
+                if (resource.totalUnits <= 0) return@forEach
+                val type = ResourceType.from(resource.type)
+                if (!type.isTimeBased && !type.isPageBased) return@forEach
+                totals[topicId] = (totals[topicId] ?: 0.0) + resource.totalUnits
+                done[topicId] = (done[topicId] ?: 0.0) +
+                    min(resource.currentUnit, resource.totalUnits)
+            }
+            totals.forEach { (topicId, total) ->
+                if (total > 0) put(topicId, (done[topicId] ?: 0.0) / total * 100.0)
+            }
+        }
+
+        private val templatesById = snapshot.templates.associateBy { it.id }
+        private val defaultTemplate = snapshot.settings.defaultMasteryTemplateId
+            ?.let(templatesById::get)
+            ?: snapshot.templates.firstOrNull { it.isDefault }
+            ?: snapshot.templates.firstOrNull { it.isBuiltIn }
+        private val stepsByTemplate = snapshot.masterySteps
+            .groupBy { it.templateId }
+            .mapValues { (_, steps) -> steps.sortedBy { it.orderIndex } }
+        private val progressByTopic = snapshot.masteryProgress
+            .groupBy { it.topicId }
+            .mapValues { (_, rows) -> rows.associateBy { it.stepId } }
+
+        private fun masteryFor(topic: TopicEntity): MasterySummary {
+            val template = topic.masteryTemplateId
+                ?.let(templatesById::get)
+                ?: defaultTemplate
+            val steps = template?.let { stepsByTemplate[it.id] } ?: emptyList()
+            val progressByStep = progressByTopic[topic.id].orEmpty()
+            val required = steps.filter { it.isRequired }.ifEmpty { steps }
+            val completed = required.count {
+                progressByStep[it.id]?.status == MasteryStatus.DONE.name
+            }
+            return MasterySummary(
+                templateId = template?.id,
+                templateName = template?.name ?: "No mastery template",
+                steps = steps,
+                completedRequired = completed,
+                requiredCount = required.size,
+                isMastered = steps.isNotEmpty() && required.isNotEmpty() &&
+                    completed == required.size,
+                progressByStep = progressByStep,
+            )
+        }
+
+        fun topicProgress(topic: TopicEntity): TopicProgress {
+            val stats = sessionStatsByTopic[topic.id]
+            val actualMinutes = stats?.actualMinutes ?: 0
+            val planned = max(0.0, topic.estimatedHours)
+            val learningRatio = snapshot.settings.learningRatio.coerceIn(0.0, 1.0)
+            val revisionShare = (snapshot.settings.revisionSharePct / 100.0).coerceIn(0.0, 1.0)
+            val learningTarget = planned * learningRatio
+            val nonLearning = planned * (1.0 - learningRatio)
+            val revisionTarget = nonLearning * revisionShare
+            val practiceTarget = nonLearning - revisionTarget
+
+            val expectedMinutes = expectedMinutesByTopic[topic.id] ?: 0
+            val expectedHours = expectedMinutes / 60.0
+            val mastery = masteryFor(topic)
+            val lastDate = stats?.lastDate
+            val daysSince = lastDate?.let { Dates.daysBetween(it, today) }
+            val toleranceMinutes = snapshot.settings.behindToleranceHours.coerceAtLeast(0.0) * 60.0
+            val remaining = max(0.0, planned - actualMinutes / 60.0)
+            val targetDate = Dates.parse(topic.targetCompletionDate) ?: Dates.parse(snapshot.project.endDate)
+            val overdue = remaining > 0.25 && targetDate != null && targetDate.isBefore(today)
+            val notYetDue = expectedMinutes <= 0 && actualMinutes == 0
+            val status = when {
+                mastery.isMastered -> ScheduleStatus.DONE
+                overdue -> ScheduleStatus.OVERDUE
+                notYetDue -> ScheduleStatus.NOT_YET_DUE
+                expectedMinutes > 0 && actualMinutes < expectedMinutes - toleranceMinutes ->
+                    ScheduleStatus.BEHIND
+                expectedMinutes > 0 && actualMinutes > expectedMinutes + toleranceMinutes ->
+                    ScheduleStatus.AHEAD
+                else -> ScheduleStatus.ON_TRACK
+            }
+
+            val attempted = stats?.attempted ?: 0
+            val correct = stats?.correct ?: 0
+            val accuracy = if (attempted > 0) correct.toDouble() / attempted * 100.0 else null
+            val activity = daysSince?.let { it > snapshot.settings.inactivityDays } ?: false
+
+            return TopicProgress(
+                topicId = topic.id,
+                plannedHours = planned,
+                learningTarget = learningTarget,
+                practiceTarget = practiceTarget,
+                revisionTarget = revisionTarget,
+                actualHours = actualMinutes / 60.0,
+                actualLearningHours = (stats?.learningMinutes ?: 0) / 60.0,
+                actualPracticeHours = (stats?.practiceMinutes ?: 0) / 60.0,
+                actualRevisionHours = (stats?.revisionMinutes ?: 0) / 60.0,
+                actualOtherHours = (stats?.otherMinutes ?: 0) / 60.0,
+                extraHours = max(0.0, actualMinutes / 60.0 - planned),
+                completionPct = if (planned > 0) {
+                    (actualMinutes / 60.0 / planned * 100.0).coerceAtMost(100.0)
+                } else {
+                    0.0
+                },
+                expectedHoursToDate = expectedHours,
+                sessionsCount = stats?.sessionsCount ?: 0,
+                questionsAttempted = attempted,
+                questionsCorrect = correct,
+                questionsIncorrect = stats?.incorrect ?: 0,
+                accuracyPct = accuracy,
+                lastStudiedDate = lastDate,
+                daysSinceLastStudy = daysSince,
+                mastery = mastery,
+                resourceCompletionPct = resourceCompletionByTopic[topic.id],
+                status = status,
+                targetHoursMet = planned <= 0.0 || actualMinutes / 60.0 + 0.01 >= planned,
+                inactivityWarning = activity && !mastery.isMastered,
+            )
+        }
     }
 
     fun subjectProgresses(
         snapshot: ProjectSnapshot,
         today: LocalDate = Dates.today(),
     ): List<SubjectProgress> {
-        val progressByTopic = snapshot.activeTopics.associate { it.id to topicProgress(it, snapshot, today) }
+        val index = ProgressIndex(snapshot, today)
+        val activeTopicsBySubject = snapshot.activeTopics.groupBy { it.subjectId }
+        val progressByTopic = snapshot.activeTopics.associate { it.id to index.topicProgress(it) }
         return snapshot.activeSubjects.map { subject ->
-            val topics = snapshot.activeTopics.filter { it.subjectId == subject.id }
+            val topics = activeTopicsBySubject[subject.id].orEmpty()
             val progresses = topics.mapNotNull { progressByTopic[it.id] }
+            val planned = progresses.sumOf { it.plannedHours }
+            val actual = progresses.sumOf { it.actualHours }
             SubjectProgress(
                 subject = subject,
                 topics = progresses,
-                plannedHours = progresses.sumOf { it.plannedHours },
-                actualHours = progresses.sumOf { it.actualHours },
-                completionPct = if (progresses.sumOf { it.plannedHours } > 0) {
-                    (progresses.sumOf { it.actualHours } / progresses.sumOf { it.plannedHours } * 100.0).coerceAtMost(100.0)
-                } else 0.0,
+                plannedHours = planned,
+                actualHours = actual,
+                completionPct = if (planned > 0) {
+                    (actual / planned * 100.0).coerceAtMost(100.0)
+                } else {
+                    0.0
+                },
                 masteredTopics = progresses.count { it.mastery.isMastered },
                 inProgressTopics = progresses.count { it.actualHours > 0 && !it.mastery.isMastered },
                 notStartedTopics = progresses.count { it.actualHours <= 0.0 && it.sessionsCount == 0 },
@@ -267,8 +373,7 @@ object ProgressEngine {
     fun resourceCompletion(topicId: Long, snapshot: ProjectSnapshot): Double? {
         val relevant = snapshot.resources.filter {
             it.topicId == topicId && it.totalUnits > 0 &&
-                (it.type == ResourceType.VIDEO.name || it.type == ResourceType.PLAYLIST.name ||
-                    it.type == ResourceType.BOOK.name || it.type == ResourceType.PDF.name)
+                (ResourceType.from(it.type).isTimeBased || ResourceType.from(it.type).isPageBased)
         }
         if (relevant.isEmpty()) return null
         val total = relevant.sumOf { it.totalUnits }

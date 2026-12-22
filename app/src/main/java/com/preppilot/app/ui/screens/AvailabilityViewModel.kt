@@ -9,6 +9,8 @@ import com.preppilot.app.data.db.WeeklyAvailabilityEntity
 import com.preppilot.app.data.repo.PrepRepository
 import com.preppilot.app.domain.Dates
 import com.preppilot.app.domain.ProjectSnapshot
+import com.preppilot.app.domain.RecoveryPolicy
+import com.preppilot.app.domain.withPolicy
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -55,7 +57,12 @@ class AvailabilityViewModel(
         }
     }
 
-    fun saveBasic(weeklyTarget: Double, bonusEnabled: Boolean, routine: RoutineDraft) {
+    fun saveBasic(
+        weeklyTarget: Double,
+        bonusEnabled: Boolean,
+        routine: RoutineDraft,
+        recovery: RecoveryPolicy,
+    ) {
         if (weeklyTarget !in 0.0..(24.0 * 7)) {
             _message.value = "Weekly target must be between 0 and 168 hours."
             return
@@ -78,6 +85,7 @@ class AvailabilityViewModel(
                     weeklyTarget = weeklyTarget,
                     rows = shares.map { (dow, share) -> dow to weeklyTarget * share },
                     bonusEnabled = bonusEnabled,
+                    recovery = recovery,
                 )
                 val current = repo.loadSnapshot(projectId)?.profile
                 if (current != null) {
@@ -107,6 +115,7 @@ class AvailabilityViewModel(
         profile: AvailabilityProfileEntity,
         rows: List<WeeklyAvailabilityEntity>,
         routine: RoutineDraft,
+        recovery: RecoveryPolicy,
     ) {
         if (routine.weeklyTarget !in 0.0..(24.0 * 7)) {
             _message.value = "Weekly target must be between 0 and 168 hours."
@@ -121,7 +130,7 @@ class AvailabilityViewModel(
             runCatching {
                 val now = System.currentTimeMillis()
                 val id = repo.saveProfile(
-                    profile.copy(
+                    profile.withPolicy(recovery).copy(
                         mode = "ADVANCED",
                         weeklyTargetHours = routine.weeklyTarget,
                         sleepHours = routine.sleepHours.coerceIn(0.0, 24.0),

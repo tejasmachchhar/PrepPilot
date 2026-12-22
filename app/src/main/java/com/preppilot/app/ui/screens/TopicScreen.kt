@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -66,6 +67,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.preppilot.app.data.db.StudyResourceEntity
 import com.preppilot.app.data.db.SubtopicEntity
 import com.preppilot.app.data.db.TopicEntity
+import com.preppilot.app.data.db.VideoItemEntity
 import com.preppilot.app.domain.Dates
 import com.preppilot.app.domain.MasteryStatus
 import com.preppilot.app.domain.MasterySummary
@@ -118,6 +120,8 @@ fun TopicScreen(
     var showAddSubtopic by remember { mutableStateOf(false) }
     var showAddResource by remember { mutableStateOf(false) }
     var updateTarget by remember { mutableStateOf<StudyResourceEntity?>(null) }
+    var videoEditTarget by remember { mutableStateOf<VideoItemEntity?>(null) }
+    var deleteVideoTarget by remember { mutableStateOf<VideoItemEntity?>(null) }
     var attachTarget by remember { mutableStateOf<StudyResourceEntity?>(null) }
     var pdfReader by remember { mutableStateOf<Pair<String, String>?>(null) }
     var resourceMenuId by remember { mutableStateOf<Long?>(null) }
@@ -189,6 +193,11 @@ fun TopicScreen(
                 val resources = remember(snap, current) {
                     snap.resources.filter { it.topicId == current.id }.sortedByDescending { it.lastAccessAt ?: 0L }
                 }
+                val topicVideos = remember(snap, current) {
+                    snap.videos.filter { it.topicId == current.id }.sortedWith(
+                        compareBy<VideoItemEntity> { it.orderIndex }.thenBy { it.id },
+                    )
+                }
                 val subtopics = remember(snap, current) {
                     snap.subtopics.filter { it.topicId == current.id }.sortedBy { it.orderIndex }
                 }
@@ -216,6 +225,24 @@ fun TopicScreen(
                                 snapshot = snap,
                                 resources = resources,
                                 onUpdate = { updateTarget = it },
+                            )
+                        }
+                    }
+                    if (topicVideos.isNotEmpty()) {
+                        item {
+                            TopicVideosCard(
+                                snapshot = snap,
+                                videos = topicVideos,
+                                onEdit = { videoEditTarget = it },
+                                onDelete = { deleteVideoTarget = it },
+                                onOpen = { url ->
+                                    val opened = runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                    }.isSuccess
+                                    if (!opened) {
+                                        Toast.makeText(context, "No app can open this link.", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
                             )
                         }
                     }
@@ -322,6 +349,29 @@ fun TopicScreen(
                 vm.updateResourcePosition(update, position, minutes, note)
                 updateTarget = null
             },
+        )
+    }
+    val videoEdit = videoEditTarget
+    if (videoEdit != null) {
+        EditVideoDialog(
+            video = videoEdit,
+            onDismiss = { videoEditTarget = null },
+            onSave = { title, duration, watched, completed ->
+                vm.updateVideo(videoEdit, title, duration, watched, completed)
+                videoEditTarget = null
+            },
+        )
+    }
+    val videoDelete = deleteVideoTarget
+    if (videoDelete != null) {
+        ConfirmDialog(
+            title = "Remove video?",
+            message = "${videoDelete.title} will be removed from the playlist. Logged study time and mastery are not changed.",
+            onConfirm = {
+                vm.deleteVideo(videoDelete)
+                deleteVideoTarget = null
+            },
+            onDismiss = { deleteVideoTarget = null },
         )
     }
     if (showDelete && topic != null) {
@@ -432,6 +482,171 @@ private fun ResumeCard(
             }
         }
     }
+}
+
+@Composable
+private fun TopicVideosCard(
+    snapshot: ProjectSnapshot,
+    videos: List<VideoItemEntity>,
+    onEdit: (VideoItemEntity) -> Unit,
+    onDelete: (VideoItemEntity) -> Unit,
+    onOpen: (String) -> Unit,
+) {
+    val completedCount = videos.count { it.isCompleted }
+    val totalMinutes = videos.sumOf { it.durationMinutes }
+    val watchedMinutes = videos.sumOf { it.watchedMinutes }
+    val nextVideo = videos.firstOrNull { !it.isCompleted }
+    SectionCard(
+        title = "Topic videos",
+        subtitle = if (totalMinutes > 0) {
+            "${Dates.formatMinutes(watchedMinutes.roundToInt())} / ${Dates.formatMinutes(totalMinutes.roundToInt())} watched"
+        } else {
+            "${videos.size} item(s)"
+        },
+    ) {
+        ProgressLine(
+            label = "Content progress",
+            progress = if (totalMinutes > 0) watchedMinutes / totalMinutes * 100.0 else 0.0,
+            valueText = "$completedCount/${videos.size}",
+        )
+        if (nextVideo != null) {
+            Spacer(Modifier.height(8.dp))
+            InfoBanner(
+                title = "Next video",
+                text = "${nextVideo.title} — resume at ${formatVideoPosition(nextVideo)}",
+                tone = BannerTone.INFO,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        videos.forEach { video ->
+            if (video != videos.first()) HorizontalDivider()
+            val playlist = snapshot.resource(video.resourceId)
+            Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Filled.PlayCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(video.title, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            buildString {
+                                append(playlist?.title ?: "Playlist")
+                                append(" · ${formatVideoPosition(video)}")
+                                if (video.isCompleted) append(" · completed")
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (video.durationMinutes > 0) {
+                    Spacer(Modifier.height(4.dp))
+                    MiniBar(
+                        label = "",
+                        value = videoProgressText(video),
+                        fraction = (video.watchedMinutes / video.durationMinutes).toFloat().coerceIn(0f, 1f),
+                        color = if (video.isCompleted) Semantic.done else MaterialTheme.colorScheme.secondary,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { onEdit(video) }) { Text("Edit") }
+                    if (!video.url.isNullOrBlank()) {
+                        TextButton(onClick = { onOpen(video.url!!) }) { Text("Open") }
+                    }
+                    IconButton(onClick = { onDelete(video) }) {
+                        Icon(
+                            Icons.Filled.Delete,
+                            contentDescription = "Remove ${video.title}",
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditVideoDialog(
+    video: VideoItemEntity,
+    onDismiss: () -> Unit,
+    onSave: (String, Double, Double, Boolean) -> Unit,
+) {
+    var title by remember(video) { mutableStateOf(video.title) }
+    var duration by remember(video) { mutableStateOf(formatNumber(video.durationMinutes)) }
+    var watched by remember(video) { mutableStateOf(formatNumber(video.watchedMinutes)) }
+    var completed by remember(video) { mutableStateOf(video.isCompleted) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val parsedDuration = duration.toDoubleOrNull()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit video progress") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Video title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                NumberField(
+                    label = "Duration (minutes)",
+                    value = duration,
+                    onValue = {
+                        duration = it
+                        completed = false
+                    },
+                    suffix = "min",
+                )
+                NumberField(
+                    label = "Watched position (minutes)",
+                    value = watched,
+                    onValue = { watched = it },
+                    suffix = "min",
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = completed, onCheckedChange = { completed = it })
+                    Text("Mark video completed", style = MaterialTheme.typography.bodySmall)
+                }
+                if (parsedDuration != null && parsedDuration > 0) {
+                    TextButton(onClick = {
+                        watched = formatNumber(parsedDuration)
+                        completed = true
+                    }) { Text("Mark as complete") }
+                }
+                if (error != null) {
+                    Text(error!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                InfoBanner(
+                    "This records where you reached in the video. Actual study minutes still come from logged sessions.",
+                    tone = BannerTone.INFO,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val durationValue = duration.toDoubleOrNull()
+                val watchedValue = watched.toDoubleOrNull() ?: 0.0
+                when {
+                    title.isBlank() -> error = "Enter a video title."
+                    durationValue == null || durationValue < 0 -> error = "Enter a valid duration."
+                    durationValue > 0 && watchedValue > durationValue + 0.001 -> error = "Watched minutes cannot exceed duration."
+                    else -> onSave(title, durationValue, watchedValue, completed)
+                }
+            }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable
@@ -721,7 +936,7 @@ private fun EditTopicDialog(
         title = { Text("Edit topic") },
         text = {
             Column(
-                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 OutlinedTextField(
@@ -836,18 +1051,14 @@ private fun AddResourceDialog(
         }
     }
 
-    val unitLabel = when (type) {
-        ResourceType.VIDEO, ResourceType.PLAYLIST -> "Total minutes"
-        ResourceType.BOOK, ResourceType.PDF -> "Total pages"
-        else -> "Total units (optional)"
-    }
+    val unitLabel = type.totalUnitLabel
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add a resource") },
         text = {
             Column(
-                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 SelectField(
@@ -882,7 +1093,7 @@ private fun AddResourceDialog(
                     label = unitLabel,
                     value = units,
                     onValue = { units = it },
-                    suffix = if (type == ResourceType.VIDEO || type == ResourceType.PLAYLIST) "min" else null,
+                    suffix = if (type.isTimeBased) "min" else null,
                 )
                 NumberField(
                     label = "Estimated study minutes (optional)",
@@ -895,7 +1106,7 @@ private fun AddResourceDialog(
                     Text(error!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
                 InfoBanner(
-                    "Courses and playlists can be split into video items later from the backup data. Position is tracked separately from study time.",
+                    "Use the setup resource step for whole-subject playlists with per-topic videos. Position is tracked separately from study time.",
                     tone = BannerTone.INFO,
                 )
             }
@@ -928,11 +1139,7 @@ private fun UpdateResourceDialog(
     var minutes by remember(resource) { mutableStateOf("0") }
     var note by remember(resource) { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
-    val unit = when (resource.type) {
-        "VIDEO", "PLAYLIST" -> "minutes"
-        "BOOK", "PDF" -> "pages"
-        else -> "units"
-    }
+    val unit = ResourceType.from(resource.type).progressUnit
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -998,11 +1205,7 @@ private fun resourceFraction(resource: StudyResourceEntity): Float {
 }
 
 private fun resourcePositionText(resource: StudyResourceEntity): String {
-    val unit = when (resource.type) {
-        "VIDEO", "PLAYLIST" -> "min"
-        "BOOK", "PDF" -> "pages"
-        else -> "units"
-    }
+    val unit = ResourceType.from(resource.type).progressUnit
     return if (resource.totalUnits > 0) {
         "${formatNumber(resource.currentUnit)} / ${formatNumber(resource.totalUnits)} $unit"
     } else {
@@ -1014,9 +1217,21 @@ private fun formatNumber(value: Double): String =
     if (kotlin.math.abs(value - value.roundToInt()) < 0.01) value.roundToInt().toString()
     else String.format(java.util.Locale.US, "%.1f", value)
 
-private fun resourceIcon(type: String) = when (ResourceType.from(type)) {
-    ResourceType.VIDEO, ResourceType.PLAYLIST -> Icons.Filled.PlayCircle
-    ResourceType.BOOK -> Icons.Filled.MenuBook
-    ResourceType.PDF -> Icons.Filled.PictureAsPdf
+private fun formatVideoPosition(video: VideoItemEntity): String {
+    if (video.durationMinutes <= 0) {
+        return if (video.isCompleted) "Completed" else "No duration set"
+    }
+    return "${Dates.formatMinutes(video.watchedMinutes.roundToInt())} / ${Dates.formatMinutes(video.durationMinutes.roundToInt())}"
+}
+
+private fun videoProgressText(video: VideoItemEntity): String {
+    if (video.durationMinutes <= 0) return if (video.isCompleted) "100%" else "0%"
+    return "${(video.watchedMinutes / video.durationMinutes * 100).roundToInt()}%"
+}
+
+private fun resourceIcon(type: String) = when {
+    ResourceType.from(type).isTimeBased -> Icons.Filled.PlayCircle
+    ResourceType.from(type) == ResourceType.PDF -> Icons.Filled.PictureAsPdf
+    ResourceType.from(type) in setOf(ResourceType.TEXTBOOK, ResourceType.REFERENCE_BOOK, ResourceType.EBOOK) -> Icons.Filled.MenuBook
     else -> Icons.Filled.Article
 }

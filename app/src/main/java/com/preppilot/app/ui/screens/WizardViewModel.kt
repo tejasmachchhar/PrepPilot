@@ -15,6 +15,9 @@ import com.preppilot.app.data.repo.PrepRepository
 import com.preppilot.app.domain.Dates
 import com.preppilot.app.domain.PlanResult
 import com.preppilot.app.domain.ProjectSnapshot
+import com.preppilot.app.domain.RecoveryPolicy
+import com.preppilot.app.domain.ResourceType
+import com.preppilot.app.domain.withPolicy
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -161,7 +164,7 @@ class WizardViewModel(
                         author = author?.takeIf { it.isNotBlank() },
                         totalUnits = totalUnits.coerceAtLeast(0.0),
                         estimatedStudyMinutes = estimatedStudyMinutes,
-                        contentDurationMinutes = if (type == "VIDEO" || type == "PLAYLIST") totalUnits else null,
+                        contentDurationMinutes = if (ResourceType.from(type).isTimeBased) totalUnits else null,
                         videoRatio = snapshot.value?.settings?.videoRatioDefault ?: 1.0,
                         createdAt = System.currentTimeMillis(),
                     ),
@@ -173,6 +176,112 @@ class WizardViewModel(
 
     fun deleteResource(id: Long) {
         viewModelScope.launch { repo.deleteResource(id) }
+    }
+
+    fun addSubjectPlaylist(
+        subjectId: Long,
+        title: String,
+        url: String?,
+        durationsText: String,
+        onDone: () -> Unit,
+    ) {
+        val projectId = _projectId.value ?: return
+        if (title.isBlank()) {
+            _error.value = "Enter a playlist title."
+            return
+        }
+        val subject = snapshot.value?.subjects?.firstOrNull { it.id == subjectId } ?: return
+        val parsed = parsePlaylistDurations(subject.id, durationsText)
+        if (parsed.error != null) {
+            _error.value = parsed.error
+            return
+        }
+        viewModelScope.launch {
+            _busy.value = true
+            runCatching {
+                repo.addSubjectPlaylist(projectId, subjectId, title.trim(), url, parsed.durations)
+                onDone()
+            }.onFailure { _error.value = it.message ?: "Could not add the subject playlist." }
+            _busy.value = false
+        }
+    }
+
+    fun updateSubjectPlaylist(
+        resource: StudyResourceEntity,
+        title: String,
+        url: String?,
+        durationsText: String,
+        onDone: () -> Unit,
+    ) {
+        if (title.isBlank()) {
+            _error.value = "Enter a playlist title."
+            return
+        }
+        val parsed = parsePlaylistDurations(resource.subjectId, durationsText)
+        if (parsed.error != null) {
+            _error.value = parsed.error
+            return
+        }
+        viewModelScope.launch {
+            _busy.value = true
+            runCatching {
+                repo.updateSubjectPlaylist(resource.id, title.trim(), url, parsed.durations)
+                onDone()
+            }.onFailure { _error.value = it.message ?: "Could not update the subject playlist." }
+            _busy.value = false
+        }
+    }
+
+    private data class PlaylistDurationParseResult(
+        val durations: List<Pair<Long, Double>>,
+        val error: String? = null,
+    )
+
+    private fun parsePlaylistDurations(subjectId: Long, durationsText: String): PlaylistDurationParseResult {
+        val topicsByName = snapshot.value?.topics
+            ?.filter { it.subjectId == subjectId }
+            ?.associateBy { it.name.trim().lowercase() }
+            ?: emptyMap()
+        val durations = mutableListOf<Pair<Long, Double>>()
+        val seen = mutableSetOf<Long>()
+        durationsText.lines().forEachIndexed { index, line ->
+            if (line.isBlank()) return@forEachIndexed
+            val parts = line.split("|", "	").map { it.trim() }
+            val topicName = parts.firstOrNull().orEmpty()
+            if (topicName.isBlank()) {
+                return PlaylistDurationParseResult(emptyList(), "Line ${index + 1}: enter a topic name.")
+            }
+            val topic = topicsByName[topicName.lowercase()]
+                ?: return PlaylistDurationParseResult(emptyList(), "Line ${index + 1}: '$topicName' is not a topic in this subject.")
+            if (!seen.add(topic.id)) {
+                return PlaylistDurationParseResult(emptyList(), "Line ${index + 1}: '${topic.name}' is listed more than once.")
+            }
+            val durationText = parts.getOrNull(1).orEmpty()
+            val minutes = if (durationText.isBlank()) 0.0 else parseDurationMinutes(durationText)
+                ?: return PlaylistDurationParseResult(emptyList(), "Line ${index + 1}: '$durationText' is not a valid duration. Use 90, 90m, 1.5h or 1h 30m.")
+            if (minutes < 0) {
+                return PlaylistDurationParseResult(emptyList(), "Line ${index + 1}: duration cannot be negative.")
+            }
+            durations += topic.id to minutes
+        }
+        if (durations.isEmpty()) {
+            return PlaylistDurationParseResult(emptyList(), "Add at least one topic. Format: Topic | 1h 30m")
+        }
+        return PlaylistDurationParseResult(durations)
+    }
+
+    private fun parseDurationMinutes(text: String): Double? {
+        val value = text.trim().lowercase().replace(" ", "")
+        if (value.isBlank()) return 0.0
+        val hoursOnly = Regex("^([0-9]+(?:\\.[0-9]+)?)h$").matchEntire(value)
+        if (hoursOnly != null) return hoursOnly.groupValues[1].toDouble() * 60.0
+        val hoursAndMinutes = Regex("^([0-9]+(?:\\.[0-9]+)?)h([0-9]+(?:\\.[0-9]+)?)m$").matchEntire(value)
+        if (hoursAndMinutes != null) {
+            return hoursAndMinutes.groupValues[1].toDouble() * 60.0 + hoursAndMinutes.groupValues[2].toDouble()
+        }
+        val minutesOnly = Regex("^([0-9]+(?:\\.[0-9]+)?)m?$").matchEntire(value)
+        if (minutesOnly != null) return minutesOnly.groupValues[1].toDouble()
+        return null
     }
 
     fun saveAvailability(
@@ -190,6 +299,7 @@ class WizardViewModel(
         deductSleep: Boolean,
         deductRoutine: Boolean,
         deductCommute: Boolean,
+        recovery: RecoveryPolicy,
         onDone: () -> Unit,
     ) {
         val projectId = _projectId.value ?: return
@@ -197,11 +307,18 @@ class WizardViewModel(
             _busy.value = true
             runCatching {
                 if (!advanced) {
-                    repo.saveBasicAvailability(projectId, weeklyTarget, hoursByDay.toList().sortedBy { it.first })
+                    repo.saveBasicAvailability(
+                        projectId = projectId,
+                        weeklyTarget = weeklyTarget,
+                        rows = hoursByDay.toList().sortedBy { it.first },
+                        recovery = recovery,
+                    )
                 } else {
                     val existing = repo.loadSnapshot(projectId)?.profile
                     val profileId = repo.saveProfile(
-                        (existing ?: AvailabilityProfileEntity(projectId = projectId)).copy(
+                        (existing ?: AvailabilityProfileEntity(projectId = projectId))
+                            .withPolicy(recovery)
+                            .copy(
                             mode = "ADVANCED",
                             weeklyTargetHours = weeklyTarget.coerceIn(0.0, 168.0),
                             sleepHours = sleepHours.coerceIn(0.0, 14.0),

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.TrendingUp
@@ -71,6 +72,7 @@ import com.preppilot.app.domain.CombinedOverview
 import com.preppilot.app.domain.Dates
 import com.preppilot.app.domain.ProjectOverview
 import com.preppilot.app.domain.ProjectSnapshot
+import com.preppilot.app.domain.RecoveryPreview
 import com.preppilot.app.domain.ScheduleStatus
 import com.preppilot.app.ui.AppViewModel
 import com.preppilot.app.ui.components.BannerTone
@@ -79,6 +81,7 @@ import com.preppilot.app.ui.components.DonutChart
 import com.preppilot.app.ui.components.DonutSlice
 import com.preppilot.app.ui.components.GroupedBarChart
 import com.preppilot.app.ui.components.InfoBanner
+import com.preppilot.app.ui.components.LoadErrorState
 import com.preppilot.app.ui.components.LoadingState
 import com.preppilot.app.ui.components.MiniBar
 import com.preppilot.app.ui.components.Pill
@@ -106,6 +109,8 @@ fun HomeScreen(
     onOpenTopic: (Long) -> Unit,
     onContinueSetup: (Long) -> Unit,
     onNewProject: () -> Unit,
+    onAddMaterials: () -> Unit = {},
+    onOpenRecovery: () -> Unit = {},
 ) {
     val vm: HomeViewModel = viewModel(
         key = "home-$projectId",
@@ -114,8 +119,11 @@ fun HomeScreen(
     val projects by appVm.projects.collectAsStateWithLifecycle()
     val selected by appVm.selectedProject.collectAsStateWithLifecycle()
     val snapshot by vm.snapshot.collectAsStateWithLifecycle()
+    val loadError by vm.loadError.collectAsStateWithLifecycle()
     val overview by vm.overview.collectAsStateWithLifecycle()
+    val recovery by vm.recovery.collectAsStateWithLifecycle()
     val combined by vm.combined.collectAsStateWithLifecycle()
+    val allError by vm.allError.collectAsStateWithLifecycle()
     val today by vm.today.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
@@ -185,7 +193,17 @@ fun HomeScreen(
 
                 if (allMode) {
                     if (combined == null) {
-                        item { Box(Modifier.fillMaxWidth().height(180.dp)) { LoadingState() } }
+                        item {
+                            if (allError != null) {
+                                LoadErrorState(
+                                    message = allError!!,
+                                    onRetry = vm::retrySnapshot,
+                                    title = "Could not load all projects",
+                                )
+                            } else {
+                                Box(Modifier.fillMaxWidth().height(180.dp)) { LoadingState() }
+                            }
+                        }
                     } else {
                         combinedDashboard(
                             combined = combined!!,
@@ -201,8 +219,29 @@ fun HomeScreen(
                     val snap = snapshot
                     val ov = overview
                     if (snap == null || ov == null) {
-                        item { Box(Modifier.fillMaxWidth().height(180.dp)) { LoadingState() } }
+                        item {
+                            if (loadError != null) {
+                                LoadErrorState(
+                                    message = loadError!!,
+                                    onRetry = vm::retrySnapshot,
+                                    title = "Could not load this project",
+                                )
+                            } else {
+                                Box(Modifier.fillMaxWidth().height(180.dp)) { LoadingState() }
+                            }
+                        }
                     } else {
+                        val rec = recovery
+                        if (rec != null && rec.hasWork && !rec.dismissedToday) {
+                            item {
+                                RecoveryBanner(
+                                    recovery = rec,
+                                    today = today,
+                                    onOpenRecovery = onOpenRecovery,
+                                    onLater = vm::dismissRecovery,
+                                )
+                            }
+                        }
                         if (snap.project.onboardingStep in 1..6) {
                             item {
                                 InfoBanner(
@@ -222,7 +261,14 @@ fun HomeScreen(
                                 }
                             }
                         }
-                        item { HeroCard(project = snap.project, overview = ov) }
+                        item {
+                            HeroCard(
+                                project = snap.project,
+                                overview = ov,
+                                recovery = rec,
+                                onOpenRecovery = onOpenRecovery,
+                            )
+                        }
                         if (snap.blocks.isEmpty()) {
                             item {
                                 OutlinedButton(onClick = { vm.generatePlan() }, enabled = !busy) {
@@ -233,7 +279,15 @@ fun HomeScreen(
                             }
                         }
                         item { TodayCard(overview = ov, onOpenStudy = onOpenStudy, onOpenPlanner = onOpenPlanner) }
-                        item { WeekCard(snapshot = snap, overview = ov, today = today) }
+                        item {
+                            WeekCard(
+                                snapshot = snap,
+                                overview = ov,
+                                today = today,
+                                recovery = rec,
+                                onOpenRecovery = onOpenRecovery,
+                            )
+                        }
                         item { BalanceCard(overview = ov) }
                         if (ov.subjects.isNotEmpty()) {
                             item {
@@ -288,6 +342,11 @@ fun HomeScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
+                                    Spacer(Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = onAddMaterials,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text("Add learning materials") }
                                 }
                             }
                         }
@@ -328,7 +387,12 @@ fun HomeScreen(
 }
 
 @Composable
-private fun HeroCard(project: ProjectEntity, overview: ProjectOverview) {
+private fun HeroCard(
+    project: ProjectEntity,
+    overview: ProjectOverview,
+    recovery: RecoveryPreview? = null,
+    onOpenRecovery: () -> Unit = {},
+) {
     val next = overview.countdowns.firstOrNull()
     Box(
         Modifier
@@ -363,6 +427,26 @@ private fun HeroCard(project: ProjectEntity, overview: ProjectOverview) {
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (recovery != null) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier.clickable(onClick = onOpenRecovery),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.Filled.Shield,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        shieldLabel(recovery),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.85f),
+                    )
+                }
             }
             Spacer(Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -481,7 +565,13 @@ private fun TodayCard(overview: ProjectOverview, onOpenStudy: () -> Unit, onOpen
 }
 
 @Composable
-private fun WeekCard(snapshot: ProjectSnapshot, overview: ProjectOverview, today: LocalDate) {
+private fun WeekCard(
+    snapshot: ProjectSnapshot,
+    overview: ProjectOverview,
+    today: LocalDate,
+    recovery: RecoveryPreview? = null,
+    onOpenRecovery: () -> Unit = {},
+) {
     val week = overview.week
     val weekStart = Dates.weekStart(today, snapshot.settings.weekStartDay)
     val days = Dates.weekDays(weekStart)
@@ -534,7 +624,137 @@ private fun WeekCard(snapshot: ProjectSnapshot, overview: ProjectOverview, today
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Spacer(Modifier.height(8.dp))
+        val weekKeys = days.map { Dates.format(it) }.toSet()
+        val placedRecovery = snapshot.blocks.filter {
+            it.isRecovery && it.date in weekKeys && it.status != "SKIPPED"
+        }
+        when {
+            recovery == null -> Row(
+                Modifier.fillMaxWidth().clickable(onClick = onOpenRecovery),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Filled.Shield,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "No recovery window · Set up",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            placedRecovery.isNotEmpty() -> Row(
+                Modifier.fillMaxWidth().clickable(onClick = onOpenRecovery),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Filled.Shield,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "Recovery · ${Dates.formatMinutes(placedRecovery.sumOf { it.plannedMinutes })} planned · " +
+                        "${placedRecovery.mapNotNull { it.topicId }.distinct().size} topic(s)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            recovery.windowDates.isNotEmpty() -> Row(
+                Modifier.fillMaxWidth().clickable(onClick = onOpenRecovery),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Filled.Shield,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "Recovery window · ${windowLabel(recovery.windowDates)} · " +
+                        Dates.formatMinutes(recovery.reservedMinutes),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            else -> Text(
+                "No recovery window before this plan ends.",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
+}
+
+@Composable
+private fun RecoveryBanner(
+    recovery: RecoveryPreview,
+    today: LocalDate,
+    onOpenRecovery: () -> Unit,
+    onLater: () -> Unit,
+) {
+    val lastWindowDay = recovery.windowDates.lastOrNull()
+    val urgent = lastWindowDay != null &&
+        !lastWindowDay.isBefore(today) &&
+        lastWindowDay.toEpochDay() - today.toEpochDay() <= 2
+    SectionCard(
+        title = if (urgent) "Week ends soon" else "Recovery needed",
+        subtitle = "Unfinished work from earlier days",
+        trailing = {
+            Icon(
+                Icons.Filled.Shield,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.tertiary,
+                modifier = Modifier.size(20.dp),
+            )
+        },
+    ) {
+        Text(
+            "${recovery.carryItems.size} topic(s) · ${Dates.formatMinutes(recovery.carryMinutes)} unfinished.",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "This week's window: ${windowLabel(recovery.windowDates)} · " +
+                Dates.formatMinutes(recovery.reservedMinutes) + ".",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onOpenRecovery, modifier = Modifier.weight(1f)) {
+                Text("Review recovery")
+            }
+            OutlinedButton(onClick = onLater) {
+                Text("Later")
+            }
+        }
+    }
+}
+
+private fun shieldLabel(recovery: RecoveryPreview): String {
+    val streak = when {
+        recovery.streakWeeks <= 0 -> "no streak yet"
+        recovery.streakWeeks == 1 -> "1-week streak"
+        else -> "${recovery.streakWeeks}-week streak"
+    }
+    val shields = when (recovery.shieldBalance) {
+        0 -> "No shields"
+        1 -> "1 shield"
+        else -> "${recovery.shieldBalance} shields"
+    }
+    return "$shields · $streak"
+}
+
+private fun windowLabel(dates: List<LocalDate>): String {
+    if (dates.isEmpty()) return "no window"
+    return dates.distinct().sorted().joinToString("–") { Dates.pretty(it, "EEE") }
 }
 
 @Composable

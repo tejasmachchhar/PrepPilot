@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -54,7 +55,9 @@ import com.preppilot.app.data.db.WeeklyAvailabilityEntity
 import com.preppilot.app.domain.AvailabilityMode
 import com.preppilot.app.domain.CapacityEngine
 import com.preppilot.app.domain.Dates
+import com.preppilot.app.domain.PlanningEngine
 import com.preppilot.app.domain.ProjectSnapshot
+import com.preppilot.app.domain.RecoveryPolicy
 import com.preppilot.app.ui.AppViewModel
 import com.preppilot.app.ui.components.BannerTone
 import com.preppilot.app.ui.components.ConfirmDialog
@@ -65,6 +68,7 @@ import com.preppilot.app.ui.components.MiniBar
 import com.preppilot.app.ui.components.NumberField
 import com.preppilot.app.ui.components.Pill
 import com.preppilot.app.ui.components.PrepScreen
+import com.preppilot.app.ui.components.RecoveryWindowCard
 import com.preppilot.app.ui.components.SectionCard
 import com.preppilot.app.ui.components.SelectField
 import com.preppilot.app.ui.components.StatTile
@@ -178,8 +182,8 @@ private fun AvailabilityContent(
     projectId: Long,
     snapshot: ProjectSnapshot,
     busy: Boolean,
-    onSaveBasic: (Double, Boolean, RoutineDraft) -> Unit,
-    onSaveAdvanced: (AvailabilityProfileEntity, List<WeeklyAvailabilityEntity>, RoutineDraft) -> Unit,
+    onSaveBasic: (Double, Boolean, RoutineDraft, RecoveryPolicy) -> Unit,
+    onSaveAdvanced: (AvailabilityProfileEntity, List<WeeklyAvailabilityEntity>, RoutineDraft, RecoveryPolicy) -> Unit,
     onMode: (String) -> Unit,
     onAddShift: () -> Unit,
     onDeleteShift: (Long) -> Unit,
@@ -230,6 +234,12 @@ private fun AvailabilityContent(
             weekStart,
             snapshot.settings.weekStartDay,
         )
+    }
+    var recoveryPolicy by remember(profile.id, profile.updatedAt) {
+        mutableStateOf(RecoveryPolicy.from(snapshot.profile))
+    }
+    val weekUsableMinutes = remember(week, snapshot.settings) {
+        PlanningEngine.usableCapacity(week.days, snapshot.settings).values.sum()
     }
     val maxFree = week.days.maxOfOrNull { it.freeHours }?.coerceAtLeast(1.0) ?: 1.0
     val routine = RoutineDraft(
@@ -393,6 +403,14 @@ private fun AvailabilityContent(
             }
         }
         item {
+            RecoveryWindowCard(
+                policy = recoveryPolicy,
+                weeklyUsableMinutes = weekUsableMinutes,
+                onPolicyChange = { recoveryPolicy = it.normalised() },
+                enabled = !busy,
+            )
+        }
+        item {
             SectionCard(title = "This week's capacity", subtitle = "Calculated from saved availability") {
                 Text(
                     "Free study hours after work, sleep and routine. Save your edits to update this preview.",
@@ -533,9 +551,9 @@ private fun AvailabilityContent(
                                 isOff = draft.off,
                             )
                         }
-                        onSaveAdvanced(profile, entityRows, routine)
+                        onSaveAdvanced(profile, entityRows, routine, recoveryPolicy)
                     } else {
-                        onSaveBasic(weeklyTarget.toDoubleOrNull() ?: -1.0, bonusEnabled, routine)
+                        onSaveBasic(weeklyTarget.toDoubleOrNull() ?: -1.0, bonusEnabled, routine, recoveryPolicy)
                     }
                 },
                 enabled = !busy,
@@ -578,7 +596,7 @@ private fun ShiftDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add a work shift") },
         text = {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -663,7 +681,7 @@ private fun OverrideDialog(
         onDismissRequest = onDismiss,
         title = { Text("Override one day") },
         text = {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 DateField(label = "Date", date = day, onDate = { day = it })
                 CheckRow("Full day off", off) { off = it }
                 if (!off) {

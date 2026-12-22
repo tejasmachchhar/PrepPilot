@@ -385,3 +385,50 @@ Known gaps remain unchanged: workbook reconciliation is pending, the mock form
 does not yet provide a per-section editor, PDFs are not embedded in backups,
 and no device acceptance run has been performed. See
 `docs/IMPLEMENTATION_STATUS.md` and `docs/MASTER_SPECIFICATION.md`.
+
+---
+
+## 14. Final hardening pass — import actions, performance, recovery settlement and acceptance (19 December 2026)
+
+This pass completed the remaining in-scope work on the existing uncommitted
+working tree after `a5a9803`; no commit, push, reset or discard was performed.
+Detailed evidence is recorded in `docs/IMPLEMENTATION_STATUS.md` §9j.
+
+| Task | Classification | Summary |
+| --- | --- | --- |
+| A — pinned AI-import actions | Done | Step 3 `Review and import` and Step 4 `Commit import` now live in pinned action bars outside the scrolling warning/review content; IME insets and navigation-bar insets are respected. Validation messages, `Go to first issue`, `canCommit`/`committing` guards and repository in-flight deduplication remain intact. Untouched draft Back now discards the bootstrap draft. |
+| B — syllabus performance | Done (debug microbenchmark) | `ProgressEngine.ProgressIndex` pre-indexes snapshot data; `SyllabusViewModels` computes overview on `Dispatchers.Default` only when the snapshot changes and filters search/filter changes asynchronously. See numbers below. |
+| C — clean-week settlement | Done | Explicit `Record clean week` confirmation wired to `RecoveryViewModel.recordCleanWeek()`/`settleCleanWeek()`; never auto-called on screen open; busy/idempotency/double-shield guards and skip preservation added; `RecoveryScreen` action bar handles empty/no-work state and shows the persisted settlement. |
+| D — optional 24-hour Undo | Deferred | Settlement rows are cumulative per target week with no per-batch source/recovery block IDs or reversal snapshot. Safe Undo requires an immutable batch journal and backup/migration support; implementing it without that would risk restoring already-used blocks or double-awarding shields/streak. Deferred with rationale in §9j and the weekly recovery plan. |
+| E — import navigation | Done (verified) | 8-scenario matrix passed (Welcome → Home with no auto-navigation, FULL_UPDATE Done → Syllabus, no-changes → materials-only → Back, Home materials entry → Back, summary Open planner → Back, shared Add materials callback, 20/20 import menu-mode cycles, 20/20 bottom-nav cycles). |
+| F — scoped visual/accessibility | Done (scoped) | Pinned bars verified at full size, with IME, while scrolling warnings, and on a temporary 360×640 dp viewport; touch targets measured 48 dp; semantics/content descriptions verified for step progress, headings and icon actions; clean-week confirmation/recorded states and loading/error/success feedback checked. Live TalkBack traversal remains manual; no long-press/tooltip actions exist in the scoped UI. |
+
+**Task B before/after (debug on-device `ProgressOverviewBenchmarkTest`, 200
+topics / 4,000 sessions / 6,000 blocks):**
+
+| State | Median | Min | Max |
+| --- | ---: | ---: | ---: |
+| Baseline | 93.24 ms | 92.30 ms | 104.01 ms |
+| After optimization (first run) | 40.08 ms | 38.36 ms | 48.11 ms |
+| After optimization (final connected run) | 39.93 ms | 38.65 ms | 54.82 ms |
+
+Median improved ~57%. These are debug microbenchmark measurements, not a
+release Macrobenchmark or 32 ms frame-rate claim.
+
+**Final verification:**
+
+- `./gradlew :app:testDebugUnitTest --offline` → **BUILD SUCCESSFUL**, 297
+  tests, 0 failures, 0 errors, 0 skipped (36 classes).
+- `ANDROID_SERIAL=127.0.0.1:5555 ./gradlew :app:connectedDebugAndroidTest --offline`
+  → **BUILD SUCCESSFUL**, 46 tests completed, 0 skipped, 0 failed.
+- Debug APK launch smoke clean; no fatal `AndroidRuntime` entries for
+  `com.preppilot.app`. `connectedDebugAndroidTest` removed the installed app on
+  this toolchain; the debug APK was reinstalled with `install -r`, and the
+  device is back at fresh Welcome onboarding (previous QA project was
+  disposable; original app data was empty).
+- Screenshots are under `.opencode/screenshots/p5-*.png` (ignored by git).
+
+Residual notes: the 360 dp compact viewport showed the review entity row's
+action strip squeezing its title (pinned bars themselves stayed fully visible);
+live TalkBack/font-scale traversal and release Macrobenchmark remain manual
+follow-ups.

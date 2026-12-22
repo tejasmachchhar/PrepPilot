@@ -1,6 +1,7 @@
 package com.preppilot.app.data.repo
 
 import android.content.Context
+import android.util.Log
 import androidx.room.withTransaction
 import com.preppilot.app.data.backup.BackupManager
 import com.preppilot.app.data.backup.RestoreResult
@@ -11,12 +12,14 @@ import com.preppilot.app.data.db.DailyAvailabilityOverrideEntity
 import com.preppilot.app.data.db.DailyPlanBlockEntity
 import com.preppilot.app.data.db.ErrorLogEntity
 import com.preppilot.app.data.db.ExamPhaseEntity
+import com.preppilot.app.data.db.ImportSessionEntity
 import com.preppilot.app.data.db.MasteryStepEntity
 import com.preppilot.app.data.db.MasteryTemplateEntity
 import com.preppilot.app.data.db.MockSectionScoreEntity
 import com.preppilot.app.data.db.MockTestEntity
 import com.preppilot.app.data.db.PrepDatabase
 import com.preppilot.app.data.db.ProjectEntity
+import com.preppilot.app.data.db.RecoveryShieldEventEntity
 import com.preppilot.app.data.db.ResourceProgressEntity
 import com.preppilot.app.data.db.ShiftPatternEntity
 import com.preppilot.app.data.db.StudyResourceEntity
@@ -31,6 +34,7 @@ import com.preppilot.app.data.db.TopicMasteryProgressEntity
 import com.preppilot.app.data.db.TopicWeeklyAllocationEntity
 import com.preppilot.app.data.db.VideoItemEntity
 import com.preppilot.app.data.db.WeeklyAvailabilityEntity
+import com.preppilot.app.data.db.WeeklyReviewEntity
 import com.preppilot.app.data.db.WeeklyStudyPlanEntity
 import com.preppilot.app.data.prefs.AppPreferences
 import com.preppilot.app.domain.ActivityCategory
@@ -45,23 +49,70 @@ import com.preppilot.app.domain.PlanKind
 import com.preppilot.app.domain.PlanResult
 import com.preppilot.app.domain.PlanningEngine
 import com.preppilot.app.domain.ProjectSnapshot
+import com.preppilot.app.domain.RecoveryEngine
+import com.preppilot.app.domain.RecoveryPolicy
+import com.preppilot.app.domain.RecoveryPreview
+import com.preppilot.app.domain.RecoverySettlement
+import com.preppilot.app.domain.RecoveryWindowFullException
+import com.preppilot.app.domain.ShieldEngine
+import com.preppilot.app.domain.ShieldRequiredException
 import com.preppilot.app.domain.WorkloadEstimator
+import com.preppilot.app.domain.withPolicy
+import com.preppilot.app.domain.syllabusimport.ConflictChoice
+import com.preppilot.app.domain.syllabusimport.FieldMergePolicy
+import com.preppilot.app.domain.syllabusimport.ImportCounts
+import com.preppilot.app.domain.syllabusimport.ImportMatcher
+import com.preppilot.app.domain.syllabusimport.ImportMode
+import com.preppilot.app.domain.syllabusimport.ImportOptions
+import com.preppilot.app.domain.syllabusimport.ImportRecordTypes
+import com.preppilot.app.domain.syllabusimport.ImportSummary
+import com.preppilot.app.domain.syllabusimport.KnownImportReferences
+import com.preppilot.app.domain.syllabusimport.ImportStep
+import com.preppilot.app.domain.syllabusimport.ResolvedResourceParent
+import com.preppilot.app.domain.syllabusimport.ResourceTypeAliases
 import com.preppilot.app.domain.syllabusimport.SyllabusImportDocument
+import com.preppilot.app.domain.syllabusimport.SyllabusStage
+import com.preppilot.app.domain.syllabusimport.SyllabusTopic
+import com.preppilot.app.domain.syllabusimport.SyllabusImportSerializer
+import com.preppilot.app.domain.syllabusimport.UserEditTracker
 import com.preppilot.app.domain.ResourceType
 import com.preppilot.app.domain.SessionStatus
 import com.preppilot.app.domain.WeekAllocation
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+/** A snapshot read that keeps a load failure visible instead of spinning. */
+data class SnapshotLoad(
+    val snapshot: ProjectSnapshot? = null,
+    val error: String? = null,
+)
+
+data class AllSnapshotsLoad(
+    val snapshots: List<ProjectSnapshot> = emptyList(),
+    val error: String? = null,
+)
 
 data class NewProjectDraft(
     val name: String,
@@ -72,6 +123,8 @@ data class NewProjectDraft(
     val language: String = "English",
     val colorArgb: Long = 0xFF0F2A56,
     val priority: Int = 2,
+    /** 0 marks an AI-onboarding shell that is completed by the first import. */
+    val onboardingStep: Int = 1,
 )
 
 data class ResourceUpdate(
@@ -127,6 +180,25 @@ class PrepRepository(
     private val preferences: AppPreferences,
 ) {
     private val dataVersion = MutableStateFlow(0L)
+
+    /** One commit at a time per project, even across wizard instances. */
+    private val importLocks = ConcurrentHashMap<Long, Mutex>()
+
+    /**
+     * Identical requests that overlap in time share one result. A ViewModel
+     * normally stops a second tap, but this also protects two wizard instances
+     * (or a tap racing a process/state restore) from writing two import rows.
+     */
+    private data class ImportFlight(
+        val document: SyllabusImportDocument,
+        val options: ImportOptions,
+        val result: CompletableDeferred<ImportSummary> = CompletableDeferred(),
+    )
+
+    private val importFlights = ConcurrentHashMap<Long, ImportFlight>()
+
+    private fun importLock(projectId: Long): Mutex =
+        importLocks.getOrPut(projectId) { Mutex() }
 
     val projects: Flow<List<ProjectEntity>> = db.projectDao().observeAll()
     val settings: Flow<AppSettingsEntity> = db.settingsDao().observeSettings()
@@ -199,8 +271,33 @@ class PrepRepository(
     )
 
     // ------------------------------------------------------------- snapshot
+    /**
+     * Retries transient snapshot failures, then emits [SnapshotLoad.error] so a
+     * screen can offer Retry instead of showing an endless spinner.
+     */
+    fun snapshotLoads(
+        projectId: Long,
+        retries: Flow<Unit> = flowOf(Unit),
+    ): Flow<SnapshotLoad> =
+        combine(dataVersion, retries) { version, _ -> version }
+            .mapLatest { loadSnapshot(projectId) }
+            .retryWhen { cause, attempt ->
+                if (cause is CancellationException || attempt >= 2) {
+                    false
+                } else {
+                    delay(250L * (attempt + 1))
+                    true
+                }
+            }
+            .map { SnapshotLoad(snapshot = it) }
+            .catch { error ->
+                Log.e("PrepRepository", "Could not load project $projectId", error)
+                emit(SnapshotLoad(error = error.message ?: "Could not load the saved data."))
+            }
+            .flowOn(Dispatchers.IO)
+
     fun snapshot(projectId: Long): Flow<ProjectSnapshot?> =
-        dataVersion.mapLatest { loadSnapshot(projectId) }.flowOn(Dispatchers.IO)
+        snapshotLoads(projectId).map { it.snapshot }
 
     suspend fun loadSnapshot(projectId: Long): ProjectSnapshot? = db.withTransaction {
         val project = db.projectDao().getById(projectId) ?: return@withTransaction null
@@ -232,6 +329,8 @@ class PrepRepository(
         val activityTypes = db.settingsDao().getActivityTypes(projectId)
         val syllabusSources = db.syllabusSourceDao().getSources(projectId)
         val syllabusImports = db.syllabusImportDao().getImports(projectId)
+        val reviews = db.planDao().getReviews(projectId)
+        val shieldEvents = db.planDao().getShieldEvents(projectId)
         val settings = db.settingsDao().getSettings() ?: AppSettingsEntity()
         ProjectSnapshot(
             project = project,
@@ -259,6 +358,8 @@ class PrepRepository(
             activityTypes = activityTypes,
             syllabusSources = syllabusSources,
             syllabusImports = syllabusImports,
+            reviews = reviews,
+            shieldEvents = shieldEvents,
             settings = settings,
             syncMetadata = db.settingsDao().getSyncMetadata(),
         )
@@ -268,10 +369,28 @@ class PrepRepository(
         projectsFirst().mapNotNull { loadSnapshot(it.id) }
 
     /** Refreshes every project whenever any data changes, for combined views. */
-    fun allSnapshots(): Flow<List<ProjectSnapshot>> =
-        combine(projects, dataVersion) { list, _ -> list }
+    fun allSnapshotsLoads(
+        retries: Flow<Unit> = flowOf(Unit),
+    ): Flow<AllSnapshotsLoad> =
+        combine(projects, dataVersion, retries) { list, _, _ -> list }
             .mapLatest { loadAllSnapshots() }
+            .retryWhen { cause, attempt ->
+                if (cause is CancellationException || attempt >= 2) {
+                    false
+                } else {
+                    delay(250L * (attempt + 1))
+                    true
+                }
+            }
+            .map { AllSnapshotsLoad(snapshots = it) }
+            .catch { error ->
+                Log.e("PrepRepository", "Could not load all project snapshots", error)
+                emit(AllSnapshotsLoad(error = error.message ?: "Could not load the saved data."))
+            }
             .flowOn(Dispatchers.IO)
+
+    fun allSnapshots(): Flow<List<ProjectSnapshot>> =
+        allSnapshotsLoads().map { it.snapshots }
 
     private suspend fun projectsFirst(): List<ProjectEntity> = db.projectDao().getAll()
 
@@ -291,7 +410,7 @@ class PrepRepository(
                 language = draft.language,
                 colorArgb = draft.colorArgb,
                 priority = draft.priority,
-                onboardingStep = 1,
+                onboardingStep = draft.onboardingStep,
                 createdAt = now,
                 updatedAt = now,
             ),
@@ -301,6 +420,13 @@ class PrepRepository(
                 projectId = id,
                 mode = "BASIC",
                 weeklyTargetHours = 23.0,
+                // New projects start with a visible, modest recovery window.
+                // Projects created before this feature keep the migration
+                // default (off) until the person enables it.
+                recoveryEnabled = true,
+                recoveryMode = "WEEKEND",
+                recoveryReservePct = 10.0,
+                recoveryDayOfWeek = 0,
                 updatedAt = now,
             ),
         )
@@ -344,6 +470,170 @@ class PrepRepository(
         invalidate()
     }
 
+    /**
+     * Removes a shell created for AI onboarding when the user backs out before
+     * committing. Returns true only when the project was still a shell; a
+     * committed project is left untouched.
+     */
+    suspend fun discardImportShell(projectId: Long): Boolean {
+        val project = db.projectDao().getById(projectId) ?: return false
+        if (project.onboardingStep != 0) return false
+        db.projectDao().deleteById(projectId)
+        // Only called from the Welcome AI path, where the shell is the selection.
+        preferences.clearSelectedProject()
+        invalidate()
+        return true
+    }
+
+    /**
+     * Fills blank project identity fields. Pass [overwrite] = true only when the
+     * user explicitly edits these values in Settings.
+     */
+    suspend fun updateProjectIdentity(
+        projectId: Long,
+        examAuthority: String?,
+        targetPost: String?,
+        notificationUrl: String?,
+        overwrite: Boolean = false,
+    ) {
+        val project = db.projectDao().getById(projectId) ?: return
+        fun pick(current: String?, incoming: String?): String? {
+            val candidate = incoming?.trim()?.takeIf { it.isNotEmpty() }
+            val existing = current?.trim()?.takeIf { it.isNotEmpty() }
+            return when {
+                overwrite -> candidate ?: existing
+                existing == null -> candidate
+                else -> existing
+            }
+        }
+        val updated = project.copy(
+            examAuthority = pick(project.examAuthority, examAuthority),
+            targetPost = pick(project.targetPost, targetPost),
+            notificationUrl = pick(project.notificationUrl, notificationUrl),
+            updatedAt = System.currentTimeMillis(),
+        )
+        if (updated == project) return
+        db.projectDao().update(updated)
+        invalidate()
+    }
+
+    // ------------------------------------------------------------- import sessions
+    suspend fun createImportSession(projectId: Long, mode: ImportMode): Long {
+        val project = db.projectDao().getById(projectId)
+        val previous = db.importSessionDao().getLatestSession(projectId)
+        val now = System.currentTimeMillis()
+        val session = ImportSessionEntity(
+            projectId = projectId,
+            mode = mode.name,
+            status = "DRAFT",
+            step = ImportStep.FORM.name,
+            examName = project?.examName,
+            examAuthority = project?.examAuthority ?: (previous?.examAuthority),
+            postApplied = project?.targetPost ?: previous?.postApplied,
+            examYear = previous?.examYear,
+            stageName = previous?.stageName,
+            examDate = previous?.examDate,
+            language = project?.language,
+            notificationUrl = project?.notificationUrl ?: previous?.notificationUrl,
+            materialLinksJson = previous?.materialLinksJson,
+            additionalInstructions = previous?.additionalInstructions,
+            officialSourceAvailable = previous?.officialSourceAvailable ?: false,
+            hasNotificationText = previous?.hasNotificationText ?: false,
+            notificationText = previous?.notificationText,
+            createdAt = now,
+            updatedAt = now,
+        )
+        val id = db.importSessionDao().insert(session)
+        invalidate()
+        return id
+    }
+
+    suspend fun loadImportSession(id: Long): ImportSessionEntity? = db.importSessionDao().getSession(id)
+
+    fun observeImportSession(id: Long): Flow<ImportSessionEntity?> = db.importSessionDao().observeSession(id)
+
+    suspend fun latestOpenSession(projectId: Long, mode: ImportMode): ImportSessionEntity? =
+        db.importSessionDao().getOpenSession(projectId, mode.name)
+
+    suspend fun latestImportSession(projectId: Long): ImportSessionEntity? =
+        db.importSessionDao().getLatestSession(projectId)
+
+    /**
+     * Import keys that already exist in the project.
+     *
+     * A materials-only document intentionally carries `stages: []`, so the
+     * parser cannot see the syllabus it is enriching. Passing these references
+     * keeps valid `topicId`/`sectionId` links instead of dropping them.
+     */
+    suspend fun knownImportReferences(projectId: Long): KnownImportReferences {
+        val subjects = db.syllabusDao().getSubjects(projectId)
+        val topics = db.syllabusDao().getAllTopicsForProject(projectId)
+        val topicIds = topics.map { it.id }.toSet()
+        return KnownImportReferences(
+            sourceIds = db.syllabusSourceDao().getSources(projectId)
+                .mapNotNull { it.importedKey }
+                .toSet(),
+            stageIds = db.projectDao().getPhases(projectId)
+                .mapNotNull { it.importedKey }
+                .toSet(),
+            sectionIds = subjects.mapNotNull { it.importedKey }.toSet(),
+            topicIds = topics.mapNotNull { it.importedKey }.toSet(),
+            subtopicIds = db.syllabusDao().getAllSubtopics()
+                .filter { it.topicId in topicIds }
+                .mapNotNull { it.importedKey }
+                .toSet(),
+        )
+    }
+
+    suspend fun saveImportSession(session: ImportSessionEntity) {
+        db.importSessionDao().update(session.copy(updatedAt = System.currentTimeMillis()))
+        invalidate()
+    }
+
+    suspend fun saveReviewedDraft(
+        id: Long,
+        document: SyllabusImportDocument,
+        decisions: Map<String, String> = emptyMap(),
+        issuesJson: String? = null,
+    ) {
+        val session = db.importSessionDao().getSession(id) ?: return
+        val decisionsJson = if (decisions.isEmpty()) {
+            null
+        } else {
+            JSONObject().apply { decisions.forEach { (key, value) -> put(key, value) } }.toString()
+        }
+        db.importSessionDao().update(
+            session.copy(
+                step = ImportStep.REVIEW.name,
+                documentJson = SyllabusImportSerializer.toJson(document),
+                decisionsJson = decisionsJson,
+                issuesJson = issuesJson ?: session.issuesJson,
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+        invalidate()
+    }
+
+    suspend fun completeImportSession(id: Long, importId: Long) {
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            db.importSessionDao().complete(id, now)
+            db.syllabusImportDao().attachSession(importId, id)
+        }
+        invalidate()
+    }
+
+    suspend fun discardImportSession(id: Long) {
+        db.importSessionDao().discard(id, System.currentTimeMillis())
+        invalidate()
+    }
+
+    suspend fun deleteOldImportDrafts(olderThanMillis: Long = 30L * 24 * 60 * 60 * 1000): Int {
+        val removed = db.importSessionDao().deleteOldDrafts(System.currentTimeMillis() - olderThanMillis)
+        if (removed > 0) invalidate()
+        return removed
+    }
+
     // ------------------------------------------------------------- phases
     suspend fun addPhase(phase: ExamPhaseEntity): Long {
         val id = db.projectDao().insertPhase(phase)
@@ -369,7 +659,18 @@ class PrepRepository(
     }
 
     suspend fun updateSubject(subject: SubjectEntity) {
-        db.syllabusDao().updateSubject(subject)
+        val existing = db.syllabusDao().getSubject(subject.id)
+        val tracked = if (existing == null) {
+            subject
+        } else {
+            subject.copy(
+                userEditedFields = UserEditTracker.merge(
+                    subject.userEditedFields,
+                    UserEditTracker.subjectChanges(existing, subject),
+                ),
+            )
+        }
+        db.syllabusDao().updateSubject(tracked)
         invalidate()
     }
 
@@ -391,7 +692,18 @@ class PrepRepository(
     }
 
     suspend fun updateTopic(topic: TopicEntity) {
-        db.syllabusDao().updateTopic(topic)
+        val existing = db.syllabusDao().getTopic(topic.id)
+        val tracked = if (existing == null) {
+            topic
+        } else {
+            topic.copy(
+                userEditedFields = UserEditTracker.merge(
+                    topic.userEditedFields,
+                    UserEditTracker.topicChanges(existing, topic),
+                ),
+            )
+        }
+        db.syllabusDao().updateTopic(tracked)
         invalidate()
     }
 
@@ -434,8 +746,9 @@ class PrepRepository(
         subjectId: Long,
         text: String,
         defaultHours: Double = 4.0,
-    ): Int = db.withTransaction {
-        val existing = db.syllabusDao().getTopicsBySubject(subjectId)
+    ): Int {
+        val result = db.withTransaction {
+            val existing = db.syllabusDao().getTopicsBySubject(subjectId)
         var order = existing.size
         var count = 0
         val now = System.currentTimeMillis()
@@ -463,242 +776,1089 @@ class PrepRepository(
             count++
         }
         count
+        }
+        invalidate()
+        return result
     }
 
-    suspend fun commitImportedSyllabus(projectId: Long, document: SyllabusImportDocument): SyllabusCommitResult = db.withTransaction {
-        val project = db.projectDao().getById(projectId) ?: throw IllegalStateException("Project not found.")
-        val now = System.currentTimeMillis()
-        val phases = db.projectDao().getPhases(projectId)
-        val subjects = db.syllabusDao().getSubjects(projectId)
-        val topics = db.syllabusDao().getAllTopicsForProject(projectId)
-        val allSubtopics = db.syllabusDao().getAllSubtopics()
-
-        val importedPhaseKeys = document.stages.map { it.stageId }.toSet()
-        val importedSubjectKeys = document.stages.flatMap { stage -> stage.sections.map { it.sectionId } }.toSet()
-        val importedTopicKeys = document.stages.flatMap { stage -> stage.sections.flatMap { section -> section.topics.map { it.topicId } } }.toSet()
-        val importedSubtopicKeys = document.stages.flatMap { stage ->
-            stage.sections.flatMap { section -> section.topics.flatMap { topic -> topic.subtopics.map { it.subtopicId } } }
-        }.toSet()
-
-        val phaseIdByKey = mutableMapOf<String, Long>()
-        document.stages.forEachIndexed { stageIndex, stage ->
-            val existing = phases.firstOrNull { it.importedKey == stage.stageId }
-                ?: phases.firstOrNull { it.name == stage.stageName && it.examDate == (stage.examDate ?: project.endDate) }
-            val phase = ExamPhaseEntity(
-                id = existing?.id ?: 0,
-                projectId = projectId,
-                name = stage.stageName.ifBlank { "Imported stage ${stageIndex + 1}" },
-                examDate = stage.examDate ?: project.endDate,
-                prepDeadline = stage.preparationDeadline,
-                totalQuestions = stage.totalQuestions ?: existing?.totalQuestions ?: 0,
-                maxMarks = stage.maxMarks ?: existing?.maxMarks ?: 0.0,
-                durationMinutes = stage.durationMinutes ?: existing?.durationMinutes ?: 0,
-                marksPerCorrect = stage.marksPerCorrect ?: existing?.marksPerCorrect ?: 1.0,
-                negativeMarking = stage.negativeMarking ?: existing?.negativeMarking ?: 0.0,
-                importedKey = stage.stageId,
-                orderIndex = existing?.orderIndex ?: stageIndex,
-            )
-            val phaseId = if (existing == null) db.projectDao().insertPhase(phase) else {
-                db.projectDao().updatePhase(phase)
-                existing.id
-            }
-            phaseIdByKey[stage.stageId] = phaseId
-        }
-
-        val subjectIdByKey = mutableMapOf<String, Long>()
-        document.stages.forEach { stage ->
-            val phaseId = phaseIdByKey[stage.stageId] ?: return@forEach
-            stage.sections.forEachIndexed { sectionIndex, section ->
-                val existing = subjects.firstOrNull { it.importedKey == section.sectionId }
-                    ?: subjects.firstOrNull { it.projectId == projectId && it.phaseId == phaseId && it.name == section.sectionName }
-                val subject = SubjectEntity(
-                    id = existing?.id ?: 0,
-                    projectId = projectId,
-                    phaseId = phaseId,
-                    importedKey = section.sectionId,
-                    name = section.sectionName.ifBlank { "Imported section ${sectionIndex + 1}" },
-                    priority = section.priority ?: existing?.priority ?: 2,
-                    orderIndex = existing?.orderIndex ?: (subjects.size + sectionIndex),
-                    isActive = section.included ?: true,
-                    notes = buildImportedNotes(
-                        existingNotes = existing?.notes,
-                        importedNotes = section.notes,
-                        extras = listOf(
-                            section.weightagePercent?.let { "Weightage: $it%" },
-                            section.questionCount?.likely?.let { "Questions: $it" },
-                            section.marks?.likely?.let { "Marks: $it" },
-                        ),
-                    ),
-                )
-                val subjectId = if (existing == null) db.syllabusDao().insertSubject(subject) else {
-                    db.syllabusDao().updateSubject(subject)
-                    existing.id
-                }
-                subjectIdByKey[section.sectionId] = subjectId
-            }
-        }
-
-        subjects.filter { it.importedKey != null && it.importedKey !in importedSubjectKeys }.forEach { subject ->
-            db.syllabusDao().setSubjectActive(subject.id, false)
-        }
-
-        val topicIdByKey = mutableMapOf<String, Long>()
-        document.stages.forEach { stage ->
-            stage.sections.forEach { section ->
-                val subjectId = subjectIdByKey[section.sectionId] ?: return@forEach
-                val phaseId = phaseIdByKey[stage.stageId]
-                section.topics.forEachIndexed { topicIndex, topic ->
-                    val existing = topics.firstOrNull { it.importedKey == topic.topicId }
-                        ?: topics.firstOrNull { it.projectId == projectId && it.subjectId == subjectId && it.name == topic.topicName }
-                    val included = topic.included ?: true
-                    val topicEntity = TopicEntity(
-                        id = existing?.id ?: 0,
-                        projectId = projectId,
-                        subjectId = subjectId,
-                        phaseId = phaseId,
-                        importedKey = topic.topicId,
-                        name = topic.topicName.ifBlank { "Imported topic ${topicIndex + 1}" },
-                        priority = topic.priority ?: existing?.priority ?: 2,
-                        estimatedHours = existing?.estimatedHours ?: WorkloadEstimator.estimate(
-                            WorkloadEstimator.Input(
-                                difficulty = topic.difficulty,
-                                targetQuestionCount = topic.questionCount?.likely ?: topic.questionCount?.max ?: topic.questionCount?.min,
-                                weightagePercent = topic.weightagePercent,
-                                subtopicCount = topic.subtopics.size,
-                                prerequisiteCount = topic.prerequisites.size,
-                            ),
-                        ),
-                        notes = buildImportedNotes(
-                            existingNotes = existing?.notes,
-                            importedNotes = topic.notes,
-                            extras = listOf(
-                                topic.description?.let { "Description: $it" },
-                                topic.difficulty?.let { "Difficulty: $it" },
-                                topic.mandatory?.let { "Mandatory: $it" },
-                                topic.included?.let { "Included: $it" },
-                                topic.questionCount?.likely?.let { "Questions: $it" },
-                                topic.marks?.likely?.let { "Marks: $it" },
-                                topic.weightagePercent?.let { "Weightage: $it%" },
-                                topic.weightageBasis?.let { "Weightage basis: $it" },
-                                topic.learningObjectives.takeIf { it.isNotEmpty() }?.let { "Learning objectives: ${it.joinToString("; ")}" },
-                                topic.sourceIds.takeIf { it.isNotEmpty() }?.let { "Sources: ${it.joinToString(", ")}" },
-                            ),
-                        ),
-                        targetCompletionDate = existing?.targetCompletionDate ?: stage.examDate ?: stage.preparationDeadline,
-                        difficulty = topic.difficulty,
-                        targetQuestionCount = topic.questionCount?.likely ?: topic.questionCount?.max ?: topic.questionCount?.min,
-                        targetMarks = topic.marks?.likely ?: topic.marks?.max ?: topic.marks?.min,
-                        weightagePercent = topic.weightagePercent,
-                        weightageBasis = topic.weightageBasis,
-                        orderIndex = existing?.orderIndex ?: (topics.size + topicIndex),
-                        isActive = included && (existing?.isActive ?: true),
-                        deletedAt = existing?.deletedAt,
-                        createdAt = existing?.createdAt ?: now,
-                    )
-                    val topicId = if (existing == null) db.syllabusDao().insertTopic(topicEntity) else {
-                        db.syllabusDao().updateTopic(topicEntity)
-                        existing.id
-                    }
-                    topicIdByKey[topic.topicId] = topicId
-
-                    val existingSubtopics = db.syllabusDao().getSubtopicsForTopic(topicId)
-                    topic.subtopics.forEachIndexed { subtopicIndex, subtopic ->
-                        val existingSubtopic = existingSubtopics.firstOrNull { it.importedKey == subtopic.subtopicId }
-                            ?: existingSubtopics.firstOrNull { it.name == subtopic.subtopicName }
-                        val subtopicEntity = SubtopicEntity(
-                            id = existingSubtopic?.id ?: 0,
-                            topicId = topicId,
-                            name = subtopic.subtopicName.ifBlank { "Imported subtopic ${subtopicIndex + 1}" },
-                            importedKey = subtopic.subtopicId,
-                            difficulty = subtopic.difficulty,
-                            estimatedHours = existingSubtopic?.estimatedHours ?: 0.0,
-                            orderIndex = existingSubtopic?.orderIndex ?: (existingSubtopics.size + subtopicIndex),
-                        )
-                        if (existingSubtopic == null) db.syllabusDao().insertSubtopic(subtopicEntity)
-                        else db.syllabusDao().updateSubtopic(subtopicEntity)
-                    }
-
-                    // Removed imported subtopics are retained for history; their names may be
-                    // duplicated on a later import, which the review screen can resolve.
-                }
-            }
-        }
-
-        document.stages.forEach { stage ->
-            stage.sections.forEach { section ->
-                section.topics.forEach { topic ->
-                    val topicId = topicIdByKey[topic.topicId] ?: return@forEach
-                    val existingTopic = db.syllabusDao().getTopic(topicId) ?: return@forEach
-                    val prerequisiteId = topic.prerequisites.firstOrNull()?.let { topicIdByKey[it] }
-                    if (prerequisiteId != existingTopic.prerequisiteTopicId) {
-                        db.syllabusDao().updateTopic(existingTopic.copy(prerequisiteTopicId = prerequisiteId))
-                    }
-                }
-            }
-        }
-
-        topics.filter { it.importedKey != null && it.importedKey !in importedTopicKeys }.forEach { topic ->
-            db.syllabusDao().setTopicActive(topic.id, false)
-        }
-
-        db.syllabusSourceDao().deleteSources(projectId)
-        db.syllabusSourceDao().insertSources(
-            document.exam.sources.map { source ->
-                SyllabusSourceEntity(
-                    projectId = projectId,
-                    importedKey = source.sourceId,
-                    title = source.title,
-                    sourceType = source.sourceType,
-                    publisher = source.publisher,
-                    url = source.url,
-                    publicationDate = source.publicationDate,
-                    relevantSection = source.relevantSection,
-                    reliability = source.reliability,
-                    createdAt = now,
-                )
-            },
-        )
-
-        db.syllabusImportDao().insertImport(
-            SyllabusImportEntity(
-                projectId = projectId,
-                schemaVersion = document.schemaVersion,
-                importedAt = now,
-                status = "committed",
-                sourceCount = document.exam.sources.size,
-                topicCount = importedTopicKeys.size,
-                subtopicCount = importedSubtopicKeys.size,
-                warningCount = document.warnings.size,
-                errorCount = 0,
-                notes = document.exam.notes ?: "",
+    /**
+     * Legacy entry point kept for the pre-P4 import screen.
+     *
+     * It now delegates to the P3 commit engine, so it inherits the fixes:
+     * no unconditional deactivation, no `null` wipes, no notes duplication,
+     * no source replacement and real resource import. Plan generation stays
+     * with the caller (the old screen generates it explicitly).
+     */
+    suspend fun commitImportedSyllabus(
+        projectId: Long,
+        document: SyllabusImportDocument,
+        estimatedHoursByTopicKey: Map<String, Double> = emptyMap(),
+    ): SyllabusCommitResult {
+        val snapshot = loadSnapshot(projectId)
+            ?: throw IllegalStateException("Project not found.")
+        val hasImportedContent = snapshot.subjects.any { it.importedKey != null } ||
+            snapshot.topics.any { it.importedKey != null }
+        val mode = if (hasImportedContent) ImportMode.FULL_UPDATE else ImportMode.INITIAL
+        val summary = commitImport(
+            projectId = projectId,
+            document = document,
+            options = ImportOptions(
+                mode = mode,
+                archiveMissing = false,
+                regeneratePlan = false,
+                estimatedHoursByTopicKey = estimatedHoursByTopicKey,
             ),
         )
-
-        invalidate()
-        SyllabusCommitResult(
-            phaseCount = document.stages.size,
-            subjectCount = importedSubjectKeys.size,
-            topicCount = importedTopicKeys.size,
-            subtopicCount = importedSubtopicKeys.size,
-            sourceCount = document.exam.sources.size,
+        return SyllabusCommitResult(
+            phaseCount = summary.phases.created + summary.phases.updated,
+            subjectCount = summary.subjects.created + summary.subjects.updated,
+            topicCount = summary.topics.created + summary.topics.updated,
+            subtopicCount = summary.subtopics.created + summary.subtopics.updated,
+            sourceCount = summary.sources.created + summary.sources.updated,
         )
     }
 
-    private fun buildImportedNotes(
-        existingNotes: String?,
-        importedNotes: String?,
-        extras: List<String?>,
-    ): String {
-        val imported = buildList {
+    /**
+     * P3 transactional commit. Everything that writes rows happens in one Room
+     * transaction; plan regeneration runs afterwards because it is expensive
+     * and must not roll the import back if it fails.
+     *
+     * Guarantees:
+     * - never deletes syllabus rows;
+     * - never touches study sessions, mastery progress, resource progress or plans;
+     * - never resets `currentUnit`, `isCompleted`, `watchedMinutes`, `videoRatio`;
+     * - missing incoming values never wipe stored values;
+     * - deactivation only in FULL_UPDATE when `archiveMissing` is explicitly on,
+     *   and only for IMPORTED records.
+     */
+    suspend fun commitImport(
+        projectId: Long,
+        document: SyllabusImportDocument,
+        options: ImportOptions = ImportOptions(),
+    ): ImportSummary {
+        while (true) {
+            val flight = ImportFlight(document, options)
+            val existing = importFlights.putIfAbsent(projectId, flight)
+            if (existing != null) {
+                if (existing.document == document && existing.options == options) {
+                    return existing.result.await()
+                }
+                // Different documents must not share a result. Wait for the
+                // current transaction, then take a fresh turn through the lock.
+                existing.result.await()
+                continue
+            }
+            try {
+                val summary = importLock(projectId).withLock {
+                    commitImportLocked(projectId, document, options)
+                }
+                flight.result.complete(summary)
+                return summary
+            } catch (error: Throwable) {
+                flight.result.completeExceptionally(error)
+                throw error
+            } finally {
+                importFlights.remove(projectId, flight)
+            }
+        }
+    }
+
+    private suspend fun commitImportLocked(
+        projectId: Long,
+        document: SyllabusImportDocument,
+        options: ImportOptions = ImportOptions(),
+    ): ImportSummary {
+        val now = System.currentTimeMillis()
+        val decisions = options.decisions
+        val warnings = mutableListOf<String>()
+        val structural = options.mode != ImportMode.MATERIALS_ONLY
+        val allowNewTopics = options.mode != ImportMode.MATERIALS_ONLY || options.includeNewTopics
+
+        class Tally {
+            var created = 0
+            var updated = 0
+            var unchanged = 0
+            var skipped = 0
+            var superseded = 0
+
+            fun result() = ImportCounts(created, updated, unchanged, skipped, superseded)
+        }
+
+        val phaseTally = Tally()
+        val subjectTally = Tally()
+        val topicTally = Tally()
+        val subtopicTally = Tally()
+        val sourceTally = Tally()
+        val resourceTally = Tally()
+        val videoTally = Tally()
+
+        val summary = db.withTransaction {
+            val project = db.projectDao().getById(projectId)
+                ?: throw IllegalStateException("Project not found.")
+            val existingPhases = db.projectDao().getPhases(projectId)
+            val existingSubjects = db.syllabusDao().getSubjects(projectId)
+            val existingTopics = db.syllabusDao().getAllTopicsForProject(projectId)
+            val projectTopicIds = existingTopics.map { it.id }.toSet()
+            val existingSubtopics = db.syllabusDao().getAllSubtopics()
+                .filter { it.topicId in projectTopicIds }
+            val existingResources = db.resourceDao().getResources(projectId)
+            val existingResourceIds = existingResources.map { it.id }.toSet()
+            val existingVideos = db.resourceDao().getAllVideos()
+                .filter { it.resourceId in existingResourceIds }
+            val existingSources = db.syllabusSourceDao().getSources(projectId)
+
+            val snapshot = ProjectSnapshot(
+                project = project,
+                phases = existingPhases,
+                subjects = existingSubjects,
+                topics = existingTopics,
+                subtopics = existingSubtopics,
+                resources = existingResources,
+                videos = existingVideos,
+                syllabusSources = existingSources,
+            )
+            val plan = ImportMatcher.match(document, snapshot, options.reviewEditedKeys)
+            warnings += plan.ambiguous.map {
+                "${it.reason} (${it.recordType}: ${it.label})"
+            }
+            val ambiguousKeys = plan.ambiguous.map { it.recordType to it.importedKey }.toSet()
+            fun isAmbiguous(type: String, key: String) = (type to key) in ambiguousKeys
+
+            /** Fields the user explicitly chose to take from the import. */
+            fun clearedFields(type: String, key: String, fields: List<String>): Set<String> =
+                fields.filterTo(mutableSetOf()) { field ->
+                    decisions[FieldMergePolicy.decisionKey(type, key, field)] ==
+                        ConflictChoice.USE_INCOMING
+                }
+
+            val phaseIdByKey = mutableMapOf<String, Long>()
+            val subjectIdByKey = mutableMapOf<String, Long>()
+            val topicIdByKey = mutableMapOf<String, Long>()
+            val topicSubjectIds = existingTopics.associate { it.id to it.subjectId }.toMutableMap()
+            if (!structural) {
+                phaseIdByKey.putAll(plan.phaseIds)
+                subjectIdByKey.putAll(plan.subjectIds)
+                topicIdByKey.putAll(plan.topicIds)
+            }
+
+            // ----- phases ---------------------------------------------------
+            if (structural) {
+                var nextPhaseOrder = existingPhases.size
+                document.stages.forEachIndexed { index, stage ->
+                    if (isAmbiguous(ImportRecordTypes.PHASE, stage.stageId)) {
+                        phaseTally.skipped++
+                        return@forEachIndexed
+                    }
+                    val existing = plan.phaseIds[stage.stageId]
+                        ?.let { id -> existingPhases.firstOrNull { it.id == id } }
+                    val origin = when {
+                        existing == null -> FieldMergePolicy.IMPORTED
+                        existing.importedKey == null -> FieldMergePolicy.MANUAL
+                        else -> FieldMergePolicy.IMPORTED
+                    }
+                    val userEdited = ""
+                    val key = stage.stageId
+                    val entity = ExamPhaseEntity(
+                        id = existing?.id ?: 0,
+                        projectId = projectId,
+                        name = mergedString(
+                            ImportRecordTypes.PHASE, key, UserEditTracker.NAME,
+                            existing?.name, stage.stageName.ifBlank { null },
+                            userEdited, origin, decisions,
+                        ) ?: existing?.name ?: "Imported stage ${index + 1}",
+                        examDate = mergedString(
+                            ImportRecordTypes.PHASE, key, "examDate",
+                            existing?.examDate, stage.examDate,
+                            userEdited, origin, decisions,
+                        ) ?: existing?.examDate ?: project.endDate,
+                        prepDeadline = mergedString(
+                            ImportRecordTypes.PHASE, key, "prepDeadline",
+                            existing?.prepDeadline, stage.preparationDeadline,
+                            userEdited, origin, decisions,
+                        ),
+                        importedKey = key,
+                        totalQuestions = mergedInt(
+                            ImportRecordTypes.PHASE, key, "totalQuestions",
+                            existing?.totalQuestions, stage.totalQuestions,
+                            userEdited, origin, decisions,
+                        ) ?: existing?.totalQuestions ?: 0,
+                        maxMarks = mergedDouble(
+                            ImportRecordTypes.PHASE, key, "maxMarks",
+                            existing?.maxMarks, stage.maxMarks,
+                            userEdited, origin, decisions,
+                        ) ?: existing?.maxMarks ?: 0.0,
+                        durationMinutes = mergedInt(
+                            ImportRecordTypes.PHASE, key, "durationMinutes",
+                            existing?.durationMinutes, stage.durationMinutes,
+                            userEdited, origin, decisions,
+                        ) ?: existing?.durationMinutes ?: 0,
+                        marksPerCorrect = mergedDouble(
+                            ImportRecordTypes.PHASE, key, "marksPerCorrect",
+                            existing?.marksPerCorrect, stage.marksPerCorrect,
+                            userEdited, origin, decisions,
+                        ) ?: existing?.marksPerCorrect ?: 1.0,
+                        negativeMarking = mergedDouble(
+                            ImportRecordTypes.PHASE, key, "negativeMarking",
+                            existing?.negativeMarking, stage.negativeMarking,
+                            userEdited, origin, decisions,
+                        ) ?: existing?.negativeMarking ?: 0.0,
+                        sectionsJson = existing?.sectionsJson ?: "[]",
+                        orderIndex = existing?.orderIndex ?: nextPhaseOrder++,
+                    )
+                    if (existing == null) {
+                        phaseIdByKey[key] = db.projectDao().insertPhase(entity)
+                        phaseTally.created++
+                    } else {
+                        phaseIdByKey[key] = existing.id
+                        if (entity == existing) {
+                            phaseTally.unchanged++
+                        } else {
+                            db.projectDao().updatePhase(entity)
+                            phaseTally.updated++
+                        }
+                    }
+                }
+            }
+
+            // ----- subjects -------------------------------------------------
+            if (structural) {
+                var nextSubjectOrder = existingSubjects.size
+                document.stages.forEach { stage ->
+                    val phaseId = phaseIdByKey[stage.stageId] ?: return@forEach
+                    stage.sections.forEachIndexed { index, section ->
+                        if (isAmbiguous(ImportRecordTypes.SUBJECT, section.sectionId)) {
+                            subjectTally.skipped++
+                            return@forEachIndexed
+                        }
+                        val existing = plan.subjectIds[section.sectionId]
+                            ?.let { id -> existingSubjects.firstOrNull { it.id == id } }
+                        val origin = existing?.origin ?: FieldMergePolicy.IMPORTED
+                        val userEdited = existing?.userEditedFields ?: ""
+                        val key = section.sectionId
+                        val incomingNotes = assembleImportedNotes(
+                            section.notes,
+                            listOf(
+                                section.weightagePercent?.let { "Weightage: $it%" },
+                                section.questionCount?.likely?.let { "Questions: $it" },
+                                section.marks?.likely?.let { "Marks: $it" },
+                                section.mandatory?.let { "Mandatory: $it" },
+                            ),
+                        )
+                        val entity = SubjectEntity(
+                            id = existing?.id ?: 0,
+                            projectId = projectId,
+                            phaseId = phaseId,
+                            importedKey = key,
+                            name = mergedString(
+                                ImportRecordTypes.SUBJECT, key, UserEditTracker.NAME,
+                                existing?.name, section.sectionName.ifBlank { null },
+                                userEdited, origin, decisions,
+                            ) ?: existing?.name ?: "Imported section ${index + 1}",
+                            priority = mergedInt(
+                                ImportRecordTypes.SUBJECT, key, UserEditTracker.PRIORITY,
+                                existing?.priority, section.priority,
+                                userEdited, origin, decisions,
+                            ) ?: existing?.priority ?: 2,
+                            colorArgb = existing?.colorArgb,
+                            orderIndex = existing?.orderIndex ?: nextSubjectOrder++,
+                            isActive = existing?.isActive ?: (section.included ?: true),
+                            notes = existing?.notes ?: "",
+                            importedNotes = incomingNotes ?: existing?.importedNotes,
+                            userEditedFields = UserEditTracker.without(
+                                userEdited,
+                                clearedFields(ImportRecordTypes.SUBJECT, key, subjectTrackedFields),
+                            ),
+                            origin = origin,
+                        )
+                        if (existing == null) {
+                            subjectIdByKey[key] = db.syllabusDao().insertSubject(entity)
+                            subjectTally.created++
+                        } else {
+                            subjectIdByKey[key] = existing.id
+                            if (entity == existing) {
+                                subjectTally.unchanged++
+                            } else {
+                                db.syllabusDao().updateSubject(entity)
+                                subjectTally.updated++
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ----- topics and subtopics ------------------------------------
+            suspend fun upsertTopic(
+                stage: SyllabusStage,
+                topic: SyllabusTopic,
+                topicIndex: Int,
+                phaseId: Long?,
+                subjectId: Long,
+                updateExisting: Boolean,
+            ): Long {
+                val existing = plan.topicIds[topic.topicId]
+                    ?.let { id -> existingTopics.firstOrNull { it.id == id } }
+                if (existing != null && !updateExisting) {
+                    topicTally.unchanged++
+                    return existing.id
+                }
+                val origin = existing?.origin ?: FieldMergePolicy.IMPORTED
+                val userEdited = existing?.userEditedFields ?: ""
+                val key = topic.topicId
+                val override = options.estimatedHoursByTopicKey[key]?.takeIf { it > 0 }
+                val estimatedHours = when {
+                    existing != null && override != null -> override
+                    existing != null -> existing.estimatedHours
+                    override != null -> override
+                    topic.estimatedHours != null && topic.estimatedHours > 0 -> topic.estimatedHours
+                    else -> WorkloadEstimator.estimate(
+                        WorkloadEstimator.Input(
+                            difficulty = topic.difficulty,
+                            targetQuestionCount = topic.questionCount?.likely
+                                ?: topic.questionCount?.max ?: topic.questionCount?.min,
+                            weightagePercent = topic.weightagePercent,
+                            subtopicCount = topic.subtopics.size,
+                            prerequisiteCount = topic.prerequisites.size,
+                        ),
+                    )
+                }
+                val incomingNotes = assembleImportedNotes(
+                    topic.notes,
+                    listOf(
+                        topic.description?.let { "Description: $it" },
+                        topic.mandatory?.let { "Mandatory: $it" },
+                        topic.included?.let { "Included: $it" },
+                        topic.questionCount?.likely?.let { "Questions: $it" },
+                        topic.marks?.likely?.let { "Marks: $it" },
+                        topic.weightagePercent?.let { "Weightage: $it%" },
+                        topic.weightageBasis?.let { "Weightage basis: $it" },
+                        topic.learningObjectives.takeIf { it.isNotEmpty() }
+                            ?.let { "Learning objectives: ${it.joinToString("; ")}" },
+                        topic.sourceIds.takeIf { it.isNotEmpty() }
+                            ?.let { "Sources: ${it.joinToString(", ")}" },
+                    ),
+                )
+                val entity = TopicEntity(
+                    id = existing?.id ?: 0,
+                    projectId = projectId,
+                    subjectId = subjectId,
+                    phaseId = existing?.phaseId ?: phaseId,
+                    name = mergedString(
+                        ImportRecordTypes.TOPIC, key, UserEditTracker.NAME,
+                        existing?.name, topic.topicName.ifBlank { null },
+                        userEdited, origin, decisions,
+                    ) ?: existing?.name ?: "Imported topic ${topicIndex + 1}",
+                    priority = mergedInt(
+                        ImportRecordTypes.TOPIC, key, UserEditTracker.PRIORITY,
+                        existing?.priority, topic.priority,
+                        userEdited, origin, decisions,
+                    ) ?: existing?.priority ?: 2,
+                    estimatedHours = estimatedHours,
+                    notes = existing?.notes ?: "",
+                    targetCompletionDate = existing?.targetCompletionDate
+                        ?: topic.targetCompletionDate
+                        ?: stage.examDate
+                        ?: stage.preparationDeadline,
+                    importedKey = key,
+                    difficulty = mergedString(
+                        ImportRecordTypes.TOPIC, key, UserEditTracker.DIFFICULTY,
+                        existing?.difficulty, topic.difficulty,
+                        userEdited, origin, decisions,
+                    ),
+                    targetQuestionCount = mergedInt(
+                        ImportRecordTypes.TOPIC, key, UserEditTracker.TARGET_QUESTION_COUNT,
+                        existing?.targetQuestionCount,
+                        topic.questionCount?.likely ?: topic.questionCount?.max ?: topic.questionCount?.min,
+                        userEdited, origin, decisions,
+                    ),
+                    targetMarks = mergedDouble(
+                        ImportRecordTypes.TOPIC, key, UserEditTracker.TARGET_MARKS,
+                        existing?.targetMarks,
+                        topic.marks?.likely ?: topic.marks?.max ?: topic.marks?.min,
+                        userEdited, origin, decisions,
+                    ),
+                    weightagePercent = mergedDouble(
+                        ImportRecordTypes.TOPIC, key, UserEditTracker.WEIGHTAGE_PERCENT,
+                        existing?.weightagePercent, topic.weightagePercent,
+                        userEdited, origin, decisions,
+                    ),
+                    weightageBasis = mergedString(
+                        ImportRecordTypes.TOPIC, key, UserEditTracker.WEIGHTAGE_BASIS,
+                        existing?.weightageBasis, topic.weightageBasis,
+                        userEdited, origin, decisions,
+                    ),
+                    masteryTemplateId = existing?.masteryTemplateId,
+                    prerequisiteTopicId = existing?.prerequisiteTopicId,
+                    orderIndex = existing?.orderIndex ?: topicIndex,
+                    isActive = existing?.isActive ?: (topic.included ?: true),
+                    deletedAt = existing?.deletedAt,
+                    createdAt = existing?.createdAt ?: now,
+                    importedNotes = incomingNotes ?: existing?.importedNotes,
+                    userEditedFields = UserEditTracker.without(
+                        userEdited,
+                        clearedFields(ImportRecordTypes.TOPIC, key, topicTrackedFields) +
+                            if (override != null) {
+                                setOf(UserEditTracker.ESTIMATED_HOURS)
+                            } else {
+                                emptySet()
+                            },
+                    ),
+                    origin = origin,
+                )
+                return if (existing == null) {
+                    val id = db.syllabusDao().insertTopic(entity)
+                    topicSubjectIds[id] = subjectId
+                    topicTally.created++
+                    id
+                } else {
+                    topicSubjectIds[existing.id] = subjectId
+                    if (entity == existing) {
+                        topicTally.unchanged++
+                    } else {
+                        db.syllabusDao().updateTopic(entity)
+                        topicTally.updated++
+                    }
+                    existing.id
+                }
+            }
+
+            if (structural) {
+                document.stages.forEach { stage ->
+                    val phaseId = phaseIdByKey[stage.stageId] ?: return@forEach
+                    stage.sections.forEach { section ->
+                        val subjectId = subjectIdByKey[section.sectionId] ?: return@forEach
+                        section.topics.forEachIndexed { topicIndex, topic ->
+                            if (isAmbiguous(ImportRecordTypes.TOPIC, topic.topicId)) {
+                                topicTally.skipped++
+                            } else {
+                                val topicId = upsertTopic(
+                                    stage, topic, topicIndex, phaseId, subjectId, updateExisting = true,
+                                )
+                                topicIdByKey[topic.topicId] = topicId
+
+                                val existingSubtopics =
+                                    db.syllabusDao().getSubtopicsForTopic(topicId)
+                                var nextSubtopicOrder = existingSubtopics.size
+                                topic.subtopics.forEachIndexed { subtopicIndex, subtopic ->
+                                    if (isAmbiguous(
+                                            ImportRecordTypes.SUBTOPIC, subtopic.subtopicId,
+                                        )
+                                    ) {
+                                        subtopicTally.skipped++
+                                        return@forEachIndexed
+                                    }
+                                    val existingSubtopic = plan.subtopicIds[subtopic.subtopicId]
+                                        ?.let { id -> existingSubtopics.firstOrNull { it.id == id } }
+                                    val subOrigin = when {
+                                        existingSubtopic == null -> FieldMergePolicy.IMPORTED
+                                        existingSubtopic.importedKey == null -> FieldMergePolicy.MANUAL
+                                        else -> FieldMergePolicy.IMPORTED
+                                    }
+                                    val subEdited = existingSubtopic?.userEditedFields ?: ""
+                                    val subKey = subtopic.subtopicId
+                                    val incomingSubNotes = assembleImportedNotes(
+                                        subtopic.notes,
+                                        listOf(
+                                            subtopic.description?.let { "Description: $it" },
+                                            subtopic.mandatory?.let { "Mandatory: $it" },
+                                            subtopic.questionCount?.likely?.let { "Questions: $it" },
+                                            subtopic.weightagePercent?.let { "Weightage: $it%" },
+                                        ),
+                                    )
+                                    val entity = SubtopicEntity(
+                                        id = existingSubtopic?.id ?: 0,
+                                        topicId = topicId,
+                                        name = mergedString(
+                                            ImportRecordTypes.SUBTOPIC, subKey, UserEditTracker.NAME,
+                                            existingSubtopic?.name, subtopic.subtopicName.ifBlank { null },
+                                            subEdited, subOrigin, decisions,
+                                        ) ?: existingSubtopic?.name
+                                        ?: "Imported subtopic ${subtopicIndex + 1}",
+                                        importedKey = subKey,
+                                        difficulty = mergedString(
+                                            ImportRecordTypes.SUBTOPIC, subKey, UserEditTracker.DIFFICULTY,
+                                            existingSubtopic?.difficulty, subtopic.difficulty,
+                                            subEdited, subOrigin, decisions,
+                                        ),
+                                        estimatedHours = existingSubtopic?.estimatedHours
+                                            ?: subtopic.estimatedHours ?: 0.0,
+                                        isCompleted = existingSubtopic?.isCompleted ?: false,
+                                        orderIndex = existingSubtopic?.orderIndex ?: nextSubtopicOrder++,
+                                        importedNotes = incomingSubNotes
+                                            ?: existingSubtopic?.importedNotes,
+                                        userEditedFields = UserEditTracker.without(
+                                            subEdited,
+                                            clearedFields(
+                                                ImportRecordTypes.SUBTOPIC,
+                                                subKey,
+                                                subtopicTrackedFields,
+                                            ),
+                                        ),
+                                    )
+                                    if (existingSubtopic == null) {
+                                        db.syllabusDao().insertSubtopic(entity)
+                                        subtopicTally.created++
+                                    } else if (entity == existingSubtopic) {
+                                        subtopicTally.unchanged++
+                                    } else {
+                                        db.syllabusDao().updateSubtopic(entity)
+                                        subtopicTally.updated++
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Materials-only: never restructure existing syllabus rows.
+                document.stages.forEach { stage ->
+                    stage.sections.forEach { section ->
+                        val subjectId = subjectIdByKey[section.sectionId] ?: return@forEach
+                        val phaseId = phaseIdByKey[stage.stageId]
+                            ?: existingSubjects.firstOrNull { it.id == subjectId }?.phaseId
+                        section.topics.forEachIndexed { topicIndex, topic ->
+                            val existingId = plan.topicIds[topic.topicId]
+                            when {
+                                existingId != null -> {
+                                    topicIdByKey[topic.topicId] = existingId
+                                    topicTally.unchanged++
+                                }
+                                allowNewTopics && !isAmbiguous(
+                                    ImportRecordTypes.TOPIC, topic.topicId,
+                                ) -> {
+                                    val id = upsertTopic(
+                                        stage, topic, topicIndex, phaseId, subjectId,
+                                        updateExisting = false,
+                                    )
+                                    topicIdByKey[topic.topicId] = id
+                                }
+                                else -> topicTally.skipped++
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Resolve prerequisites now that every key has an id.
+            document.stages.forEach { stage ->
+                stage.sections.forEach { section ->
+                    section.topics.forEach { topic ->
+                        val topicId = topicIdByKey[topic.topicId] ?: return@forEach
+                        val current = db.syllabusDao().getTopic(topicId) ?: return@forEach
+                        if (current.prerequisiteTopicId != null) return@forEach
+                        val prerequisiteId = topic.prerequisites.firstOrNull()
+                            ?.let { topicIdByKey[it] }
+                        if (prerequisiteId != null && prerequisiteId != current.id) {
+                            db.syllabusDao().updateTopic(
+                                current.copy(prerequisiteTopicId = prerequisiteId),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ----- sources (upsert, never delete) ---------------------------
+            document.exam.sources.forEach { source ->
+                if (isAmbiguous(ImportRecordTypes.SOURCE, source.sourceId)) {
+                    sourceTally.skipped++
+                    return@forEach
+                }
+                val existing = plan.sourceIds[source.sourceId]
+                    ?.let { id -> existingSources.firstOrNull { it.id == id } }
+                val origin = when {
+                    existing == null -> FieldMergePolicy.IMPORTED
+                    existing.importedKey == null -> FieldMergePolicy.MANUAL
+                    else -> FieldMergePolicy.IMPORTED
+                }
+                val key = source.sourceId
+                val entity = SyllabusSourceEntity(
+                    id = existing?.id ?: 0,
+                    projectId = projectId,
+                    importedKey = key,
+                    title = mergedString(
+                        ImportRecordTypes.SOURCE, key, UserEditTracker.NAME,
+                        existing?.title, source.title,
+                        "", origin, decisions,
+                    ) ?: existing?.title ?: "Untitled source",
+                    sourceType = mergedString(
+                        ImportRecordTypes.SOURCE, key, UserEditTracker.TYPE,
+                        existing?.sourceType, source.sourceType,
+                        "", origin, decisions,
+                    ) ?: existing?.sourceType ?: "website",
+                    publisher = mergedString(
+                        ImportRecordTypes.SOURCE, key, UserEditTracker.AUTHOR,
+                        existing?.publisher, source.publisher,
+                        "", origin, decisions,
+                    ),
+                    url = mergedString(
+                        ImportRecordTypes.SOURCE, key, UserEditTracker.URL,
+                        existing?.url, source.url,
+                        "", origin, decisions,
+                    ),
+                    publicationDate = mergedString(
+                        ImportRecordTypes.SOURCE, key, "publicationDate",
+                        existing?.publicationDate, source.publicationDate,
+                        "", origin, decisions,
+                    ),
+                    relevantSection = mergedString(
+                        ImportRecordTypes.SOURCE, key, "relevantSection",
+                        existing?.relevantSection, source.relevantSection,
+                        "", origin, decisions,
+                    ),
+                    reliability = mergedString(
+                        ImportRecordTypes.SOURCE, key, "reliability",
+                        existing?.reliability, source.reliability,
+                        "", origin, decisions,
+                    ),
+                    createdAt = existing?.createdAt ?: now,
+                )
+                if (existing == null) {
+                    db.syllabusSourceDao().insertSource(entity)
+                    sourceTally.created++
+                } else if (entity == existing) {
+                    sourceTally.unchanged++
+                } else {
+                    // The rebuilt entity carries the existing id; inserting it a
+                    // second time aborts the whole commit on the primary key.
+                    db.syllabusSourceDao().updateSource(entity)
+                    sourceTally.updated++
+                }
+            }
+
+            // ----- resources and videos ------------------------------------
+            document.resources.forEach { resource ->
+                if (isAmbiguous(ImportRecordTypes.RESOURCE, resource.resourceId)) {
+                    resourceTally.skipped++
+                    return@forEach
+                }
+                val parent = plan.resourceParents[resource.resourceId] ?: ResolvedResourceParent()
+                val topicId = parent.topicId ?: resource.topicId?.let { topicIdByKey[it] }
+                val subtopicId = parent.subtopicId
+                val subjectId = parent.subjectId
+                    ?: topicId?.let { topicSubjectIds[it] }
+                    ?: resource.sectionId?.let { subjectIdByKey[it] }
+                val parentUnresolved = (resource.topicId != null && topicId == null) ||
+                    (resource.subtopicId != null && subtopicId == null) ||
+                    (resource.sectionId != null && subjectId == null)
+                if (parentUnresolved || subjectId == null) {
+                    resourceTally.skipped++
+                    warnings += "Material \"${resource.title}\" has no resolvable parent in this project."
+                    return@forEach
+                }
+
+                val existing = plan.resourceIds[resource.resourceId]
+                    ?.let { id -> existingResources.firstOrNull { it.id == id } }
+                val origin = existing?.origin ?: FieldMergePolicy.IMPORTED
+                val userEdited = existing?.userEditedFields ?: ""
+                val key = resource.resourceId
+                val playlistMinutes = resource.playlistItems.sumOf { it.durationMinutes ?: 0.0 }
+                val incomingUnits = resource.totalUnits
+                    ?: resource.contentDurationMinutes
+                    ?: resource.pageCount?.toDouble()
+                    ?: playlistMinutes.takeIf { it > 0 }
+                val incomingNotes = assembleImportedNotes(
+                    resource.notes,
+                    listOf(
+                        resource.provenance?.let { "Provenance: $it" },
+                        resource.confidence?.let { "Confidence: $it" },
+                        resource.pageCount?.let { "Pages: $it" },
+                    ),
+                )
+                val entity = StudyResourceEntity(
+                    id = existing?.id ?: 0,
+                    projectId = projectId,
+                    subjectId = subjectId,
+                    topicId = topicId,
+                    subtopicId = subtopicId,
+                    type = mergedString(
+                        ImportRecordTypes.RESOURCE, key, UserEditTracker.TYPE,
+                        existing?.type, ResourceTypeAliases.canonicalName(resource.resourceType),
+                        userEdited, origin, decisions,
+                    ) ?: existing?.type
+                    ?: ResourceTypeAliases.canonicalName(resource.resourceType),
+                    title = mergedString(
+                        ImportRecordTypes.RESOURCE, key, UserEditTracker.NAME,
+                        existing?.title, resource.title.ifBlank { null },
+                        userEdited, origin, decisions,
+                    ) ?: existing?.title ?: "Imported material",
+                    url = mergedString(
+                        ImportRecordTypes.RESOURCE, key, UserEditTracker.URL,
+                        existing?.url, resource.url,
+                        userEdited, origin, decisions,
+                    ),
+                    author = mergedString(
+                        ImportRecordTypes.RESOURCE, key, UserEditTracker.AUTHOR,
+                        existing?.author, resource.author,
+                        userEdited, origin, decisions,
+                    ),
+                    notes = existing?.notes ?: "",
+                    totalUnits = mergedDouble(
+                        ImportRecordTypes.RESOURCE, key, UserEditTracker.TOTAL_UNITS,
+                        existing?.totalUnits, incomingUnits,
+                        userEdited, origin, decisions,
+                    ) ?: existing?.totalUnits ?: 0.0,
+                    currentUnit = existing?.currentUnit ?: 0.0,
+                    contentDurationMinutes = mergedDouble(
+                        ImportRecordTypes.RESOURCE, key, UserEditTracker.CONTENT_DURATION_MINUTES,
+                        existing?.contentDurationMinutes, resource.contentDurationMinutes,
+                        userEdited, origin, decisions,
+                    ),
+                    estimatedStudyMinutes = mergedDouble(
+                        ImportRecordTypes.RESOURCE, key, UserEditTracker.ESTIMATED_STUDY_MINUTES,
+                        existing?.estimatedStudyMinutes, resource.estimatedStudyMinutes,
+                        userEdited, origin, decisions,
+                    ),
+                    videoRatio = existing?.videoRatio ?: 1.0,
+                    isCompleted = existing?.isCompleted ?: false,
+                    lastAccessAt = existing?.lastAccessAt,
+                    metadataJson = existing?.metadataJson
+                        ?: resource.metadataJson?.takeIf { it.isNotBlank() } ?: "{}",
+                    createdAt = existing?.createdAt ?: now,
+                    importedKey = key,
+                    importedNotes = incomingNotes ?: existing?.importedNotes,
+                    sourceIdsJson = resource.sourceIds.takeIf { it.isNotEmpty() }
+                        ?.let { JSONArray(it).toString() } ?: existing?.sourceIdsJson,
+                    provenance = mergedString(
+                        ImportRecordTypes.RESOURCE, key, "provenance",
+                        existing?.provenance, resource.provenance,
+                        userEdited, origin, decisions,
+                    ),
+                    confidence = mergedString(
+                        ImportRecordTypes.RESOURCE, key, "confidence",
+                        existing?.confidence, resource.confidence,
+                        userEdited, origin, decisions,
+                    ),
+                    userEditedFields = UserEditTracker.without(
+                        userEdited,
+                        clearedFields(ImportRecordTypes.RESOURCE, key, resourceTrackedFields),
+                    ),
+                    origin = origin,
+                    lastImportedAt = now,
+                )
+                val comparable = entity.copy(lastImportedAt = existing?.lastImportedAt)
+                val resourceId = when {
+                    existing == null -> {
+                        resourceTally.created++
+                        db.resourceDao().insert(entity)
+                    }
+                    comparable == existing -> {
+                        resourceTally.unchanged++
+                        existing.id
+                    }
+                    else -> {
+                        resourceTally.updated++
+                        db.resourceDao().update(entity)
+                        existing.id
+                    }
+                }
+
+                val existingVideos = db.resourceDao().getVideos(resourceId)
+                var nextVideoOrder = existingVideos.size
+                val matchedItems = plan.playlistVideoIds[resource.resourceId].orEmpty()
+                resource.playlistItems.forEach { item ->
+                    val existingVideo = matchedItems[item.itemId]
+                        ?.let { id -> existingVideos.firstOrNull { it.id == id } }
+                    val itemTopicId = item.topicId?.let { topicIdByKey[it] } ?: existingVideo?.topicId
+                    val entityVideo = VideoItemEntity(
+                        id = existingVideo?.id ?: 0,
+                        resourceId = resourceId,
+                        topicId = itemTopicId,
+                        title = item.title.ifBlank { existingVideo?.title ?: "Video ${nextVideoOrder + 1}" },
+                        url = item.url?.takeIf { it.isNotBlank() } ?: existingVideo?.url,
+                        durationMinutes = item.durationMinutes
+                            ?.takeIf { it > 0 }
+                            ?: existingVideo?.durationMinutes
+                            ?: 0.0,
+                        // Content position is user progress: never reset or overwrite.
+                        watchedMinutes = existingVideo?.watchedMinutes ?: 0.0,
+                        isCompleted = existingVideo?.isCompleted ?: false,
+                        orderIndex = existingVideo?.orderIndex ?: nextVideoOrder++,
+                        lastWatchedAt = existingVideo?.lastWatchedAt,
+                        importedKey = item.itemId,
+                    )
+                    if (existingVideo == null) {
+                        db.resourceDao().insertVideo(entityVideo)
+                        videoTally.created++
+                    } else if (entityVideo == existingVideo) {
+                        videoTally.unchanged++
+                    } else {
+                        db.resourceDao().updateVideo(entityVideo)
+                        videoTally.updated++
+                    }
+                }
+            }
+
+            // ----- archive missing (FULL_UPDATE, explicit, IMPORTED only) ---
+            if (structural && options.mode == ImportMode.FULL_UPDATE &&
+                options.archiveMissing && document.stages.isNotEmpty()
+            ) {
+                val keepSubjectKeys = document.stages
+                    .flatMap { stage -> stage.sections.map { it.sectionId } }
+                    .toSet()
+                existingSubjects.filter {
+                    it.importedKey != null &&
+                        it.importedKey !in keepSubjectKeys &&
+                        it.origin == FieldMergePolicy.IMPORTED &&
+                        it.isActive
+                }.forEach {
+                    db.syllabusDao().setSubjectActive(it.id, false)
+                    subjectTally.superseded++
+                }
+                val keepTopicKeys = document.stages
+                    .flatMap { stage ->
+                        stage.sections.flatMap { section -> section.topics.map { it.topicId } }
+                    }
+                    .toSet()
+                existingTopics.filter {
+                    it.importedKey != null &&
+                        it.importedKey !in keepTopicKeys &&
+                        it.origin == FieldMergePolicy.IMPORTED &&
+                        it.isActive && it.deletedAt == null
+                }.forEach {
+                    db.syllabusDao().setTopicActive(it.id, false)
+                    topicTally.superseded++
+                }
+            }
+
+            // ----- exam identity: fill blanks, or replace a shell's placeholders -----
+            val identity = document.exam
+            val incomingExamName = identity.examName.trim().takeIf { it.isNotEmpty() }
+            val filledProject = if (project.onboardingStep == 0) {
+                project.copy(
+                    name = incomingExamName ?: project.name,
+                    examName = incomingExamName ?: project.examName,
+                    examAuthority = identity.conductingBody?.takeIf { it.isNotBlank() }
+                        ?: project.examAuthority,
+                    targetPost = identity.targetPost?.takeIf { it.isNotBlank() }
+                        ?: project.targetPost,
+                    notificationUrl = identity.notificationUrl?.takeIf { it.isNotBlank() }
+                        ?: project.notificationUrl,
+                    onboardingStep = 7,
+                )
+            } else {
+                project.copy(
+                    examName = project.examName.takeIf { it.isNotBlank() } ?: identity.examName,
+                    examAuthority = project.examAuthority
+                        ?: identity.conductingBody?.takeIf { it.isNotBlank() },
+                    targetPost = project.targetPost
+                        ?: identity.targetPost?.takeIf { it.isNotBlank() },
+                    notificationUrl = project.notificationUrl
+                        ?: identity.notificationUrl?.takeIf { it.isNotBlank() },
+                )
+            }
+            if (filledProject != project) {
+                db.projectDao().update(filledProject.copy(updatedAt = now))
+            }
+
+            val createdTotal = listOf(
+                phaseTally, subjectTally, topicTally, subtopicTally,
+                sourceTally, resourceTally, videoTally,
+            ).sumOf { it.created }
+            val updatedTotal = listOf(
+                phaseTally, subjectTally, topicTally, subtopicTally,
+                sourceTally, resourceTally, videoTally,
+            ).sumOf { it.updated }
+            val unchangedTotal = listOf(
+                phaseTally, subjectTally, topicTally, subtopicTally,
+                sourceTally, resourceTally, videoTally,
+            ).sumOf { it.unchanged }
+            val skippedTotal = listOf(
+                phaseTally, subjectTally, topicTally, subtopicTally,
+                sourceTally, resourceTally, videoTally,
+            ).sumOf { it.skipped }
+            val supersededTotal = listOf(subjectTally, topicTally).sumOf { it.superseded }
+            val noChanges = createdTotal == 0 && updatedTotal == 0 &&
+                skippedTotal == 0 && supersededTotal == 0
+
+            val importId = db.syllabusImportDao().insertImport(
+                SyllabusImportEntity(
+                    projectId = projectId,
+                    schemaVersion = document.schemaVersion,
+                    importedAt = now,
+                    status = if (noChanges) "NO_CHANGES" else "committed",
+                    sourceCount = document.exam.sources.size,
+                    topicCount = document.stages.sumOf { stage ->
+                        stage.sections.sumOf { section -> section.topics.size }
+                    },
+                    subtopicCount = document.stages.sumOf { stage ->
+                        stage.sections.sumOf { section ->
+                            section.topics.sumOf { topic -> topic.subtopics.size }
+                        }
+                    },
+                    warningCount = document.warnings.size + warnings.size,
+                    errorCount = 0,
+                    notes = document.exam.notes ?: "",
+                    mode = options.mode.name,
+                    sessionId = options.sessionId,
+                    materialCount = document.resources.size,
+                    createdCount = createdTotal,
+                    updatedCount = updatedTotal,
+                    unchangedCount = unchangedTotal,
+                    skippedCount = skippedTotal,
+                    supersededCount = supersededTotal,
+                    promptTemplateId = options.promptTemplateId,
+                    promptTemplateVersion = options.promptTemplateVersion,
+                ),
+            )
+            options.sessionId?.let { sessionId ->
+                db.importSessionDao().complete(sessionId, now)
+                db.syllabusImportDao().attachSession(importId, sessionId)
+            }
+
+            ImportSummary(
+                importId = importId,
+                mode = options.mode,
+                phases = phaseTally.result(),
+                subjects = subjectTally.result(),
+                topics = topicTally.result(),
+                subtopics = subtopicTally.result(),
+                sources = sourceTally.result(),
+                resources = resourceTally.result(),
+                videos = videoTally.result(),
+                warnings = warnings.toList(),
+                conflictsResolved = decisions.size,
+                ambiguous = plan.ambiguous,
+            )
+        }
+
+        invalidate()
+
+        val regenerate = options.regeneratePlan
+            ?: (options.mode != ImportMode.MATERIALS_ONLY)
+        if (!regenerate) return summary
+        return try {
+            generatePlan(projectId)
+            summary.copy(planRegenerated = true)
+        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            summary.copy(planError = error.message ?: "Plan generation failed.")
+        }
+    }
+
+    private val subjectTrackedFields = listOf(
+        UserEditTracker.NAME,
+        UserEditTracker.PRIORITY,
+        UserEditTracker.NOTES,
+        UserEditTracker.PHASE_ID,
+    )
+
+    private val topicTrackedFields = listOf(
+        UserEditTracker.NAME,
+        UserEditTracker.PRIORITY,
+        UserEditTracker.ESTIMATED_HOURS,
+        UserEditTracker.DIFFICULTY,
+        UserEditTracker.TARGET_QUESTION_COUNT,
+        UserEditTracker.TARGET_MARKS,
+        UserEditTracker.WEIGHTAGE_PERCENT,
+        UserEditTracker.WEIGHTAGE_BASIS,
+        UserEditTracker.NOTES,
+        UserEditTracker.TARGET_COMPLETION_DATE,
+    )
+
+    private val subtopicTrackedFields = listOf(
+        UserEditTracker.NAME,
+        UserEditTracker.DIFFICULTY,
+    )
+
+    private val resourceTrackedFields = listOf(
+        UserEditTracker.NAME,
+        UserEditTracker.TYPE,
+        UserEditTracker.URL,
+        UserEditTracker.AUTHOR,
+        UserEditTracker.TOTAL_UNITS,
+        UserEditTracker.ESTIMATED_STUDY_MINUTES,
+        UserEditTracker.CONTENT_DURATION_MINUTES,
+        UserEditTracker.NOTES,
+        UserEditTracker.TOPIC_ID,
+        UserEditTracker.SUBTOPIC_ID,
+    )
+
+    private fun mergedString(
+        recordType: String,
+        importedKey: String,
+        field: String,
+        current: String?,
+        incoming: String?,
+        userEditedFields: String?,
+        origin: String?,
+        decisions: Map<String, ConflictChoice>,
+    ): String? = if (FieldMergePolicy.useIncoming(
+            recordType = recordType,
+            importedKey = importedKey,
+            field = field,
+            current = current,
+            incoming = incoming,
+            userEditedFields = userEditedFields,
+            origin = origin,
+            decisions = decisions,
+        )
+    ) {
+        incoming
+    } else {
+        current
+    }
+
+    private fun mergedInt(
+        recordType: String,
+        importedKey: String,
+        field: String,
+        current: Int?,
+        incoming: Int?,
+        userEditedFields: String?,
+        origin: String?,
+        decisions: Map<String, ConflictChoice>,
+    ): Int? = if (FieldMergePolicy.useIncoming(
+            recordType = recordType,
+            importedKey = importedKey,
+            field = field,
+            current = current,
+            incoming = incoming,
+            userEditedFields = userEditedFields,
+            origin = origin,
+            decisions = decisions,
+        )
+    ) {
+        incoming
+    } else {
+        current
+    }
+
+    private fun mergedDouble(
+        recordType: String,
+        importedKey: String,
+        field: String,
+        current: Double?,
+        incoming: Double?,
+        userEditedFields: String?,
+        origin: String?,
+        decisions: Map<String, ConflictChoice>,
+    ): Double? = if (FieldMergePolicy.useIncoming(
+            recordType = recordType,
+            importedKey = importedKey,
+            field = field,
+            current = current,
+            incoming = incoming,
+            userEditedFields = userEditedFields,
+            origin = origin,
+            decisions = decisions,
+        )
+    ) {
+        incoming
+    } else {
+        current
+    }
+
+    /**
+     * AI notes are separate from the user's own [notes]. They are replaced on
+     * each import (never appended), and a blank import never clears them.
+     */
+    private fun assembleImportedNotes(importedNotes: String?, extras: List<String?>): String? {
+        val parts = buildList {
             importedNotes?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
-            extras.mapNotNull { it?.trim()?.takeIf { value -> value.isNotEmpty() } }.forEach { add(it) }
+            extras.mapNotNull { it?.trim()?.takeIf { value -> value.isNotEmpty() } }
+                .forEach { add(it) }
         }
-        val existing = existingNotes?.trim().orEmpty()
-        return when {
-            imported.isEmpty() -> existing
-            existing.isEmpty() -> imported.joinToString("\\n")
-            else -> existing + "\\n" + imported.joinToString("\\n")
-        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString("\n")
     }
 
     suspend fun saveMasteryTemplate(
@@ -809,7 +1969,18 @@ class PrepRepository(
     }
 
     suspend fun updateResource(resource: StudyResourceEntity) {
-        db.resourceDao().update(resource)
+        val existing = db.resourceDao().getResource(resource.id)
+        val tracked = if (existing == null) {
+            resource
+        } else {
+            resource.copy(
+                userEditedFields = UserEditTracker.merge(
+                    resource.userEditedFields,
+                    UserEditTracker.resourceChanges(existing, resource),
+                ),
+            )
+        }
+        db.resourceDao().update(tracked)
         invalidate()
     }
 
@@ -859,18 +2030,122 @@ class PrepRepository(
         invalidate()
     }
 
+    suspend fun addSubjectPlaylist(
+        projectId: Long,
+        subjectId: Long,
+        title: String,
+        url: String?,
+        topicDurations: List<Pair<Long, Double>>,
+    ): Long = db.withTransaction {
+        val now = System.currentTimeMillis()
+        val totalMinutes = topicDurations.sumOf { it.second }
+        val resourceId = db.resourceDao().insert(
+            StudyResourceEntity(
+                projectId = projectId,
+                subjectId = subjectId,
+                topicId = null,
+                type = "PLAYLIST",
+                title = title.trim().ifBlank { "Subject playlist" },
+                url = url?.takeIf { it.isNotBlank() },
+                totalUnits = totalMinutes,
+                contentDurationMinutes = totalMinutes,
+                videoRatio = 1.0,
+                createdAt = now,
+            ),
+        )
+        val videos = topicDurations.mapIndexed { index, (topicId, minutes) ->
+            VideoItemEntity(
+                resourceId = resourceId,
+                topicId = topicId,
+                title = db.syllabusDao().getTopic(topicId)?.name ?: "Topic ${index + 1}",
+                url = url?.takeIf { it.isNotBlank() },
+                durationMinutes = minutes,
+                orderIndex = index,
+            )
+        }
+        if (videos.isNotEmpty()) db.resourceDao().insertVideos(videos)
+        invalidate()
+        resourceId
+    }
+
     suspend fun addVideos(videos: List<VideoItemEntity>) {
         db.resourceDao().insertVideos(videos)
         invalidate()
     }
 
+    /** Replaces the topic durations in a subject playlist while preserving watch progress. */
+    suspend fun updateSubjectPlaylist(
+        resourceId: Long,
+        title: String,
+        url: String?,
+        topicDurations: List<Pair<Long, Double>>,
+    ): Unit = db.withTransaction {
+        val resource = db.resourceDao().getResource(resourceId)
+            ?: throw IllegalArgumentException("Playlist not found.")
+        require(resource.type == "PLAYLIST") { "This resource is not a playlist." }
+
+        db.resourceDao().update(
+            resource.copy(
+                title = title.trim().ifBlank { resource.title },
+                url = url?.takeIf { it.isNotBlank() },
+                lastAccessAt = System.currentTimeMillis(),
+            ),
+        )
+        val existing = db.resourceDao().getVideos(resourceId)
+        val retainedTopicIds = topicDurations.map { it.first }.toSet()
+
+        existing.filter { it.topicId != null && it.topicId !in retainedTopicIds }.forEach { video ->
+            db.resourceDao().deleteVideo(video.id)
+        }
+        topicDurations.forEachIndexed { index, (topicId, minutes) ->
+            val topic = db.syllabusDao().getTopic(topicId)
+            val current = existing.firstOrNull { it.topicId == topicId }
+            if (current == null) {
+                db.resourceDao().insertVideo(
+                    VideoItemEntity(
+                        resourceId = resourceId,
+                        topicId = topicId,
+                        title = topic?.name ?: "Topic ${index + 1}",
+                        url = url?.takeIf { it.isNotBlank() },
+                        durationMinutes = minutes.coerceAtLeast(0.0),
+                        orderIndex = index,
+                    ),
+                )
+            } else {
+                val watched = current.watchedMinutes.coerceAtLeast(0.0)
+                val nextWatched = if (minutes > 0) watched.coerceAtMost(minutes) else watched
+                db.resourceDao().updateVideo(
+                    current.copy(
+                        topicId = topicId,
+                        title = topic?.name ?: current.title,
+                        durationMinutes = minutes.coerceAtLeast(0.0),
+                        watchedMinutes = nextWatched,
+                        isCompleted = current.isCompleted && (minutes <= 0.0 || nextWatched >= minutes - 0.5),
+                        orderIndex = index,
+                    ),
+                )
+            }
+        }
+        refreshPlaylistTotals(resourceId)
+        invalidate()
+    }
+
     suspend fun updateVideo(video: VideoItemEntity) {
-        db.resourceDao().updateVideo(video)
+        val current = db.resourceDao().getVideo(video.id) ?: return
+        val clamped = if (video.durationMinutes > 0) {
+            video.copy(watchedMinutes = video.watchedMinutes.coerceAtLeast(0.0).coerceAtMost(video.durationMinutes))
+        } else {
+            video.copy(watchedMinutes = video.watchedMinutes.coerceAtLeast(0.0))
+        }
+        db.resourceDao().updateVideo(clamped)
+        refreshPlaylistTotals(clamped.resourceId)
         invalidate()
     }
 
     suspend fun deleteVideo(id: Long) {
+        val video = db.resourceDao().getVideo(id) ?: return
         db.resourceDao().deleteVideo(id)
+        refreshPlaylistTotals(video.resourceId)
         invalidate()
     }
 
@@ -903,21 +2178,41 @@ class PrepRepository(
         invalidate()
     }
 
+    private suspend fun refreshPlaylistTotals(resourceId: Long) {
+        val resource = db.resourceDao().getResource(resourceId) ?: return
+        if (resource.type != "PLAYLIST") return
+        val videos = db.resourceDao().getVideos(resourceId)
+        val watched = videos.sumOf { it.watchedMinutes.coerceAtLeast(0.0) }
+        val duration = videos.sumOf { it.durationMinutes.coerceAtLeast(0.0) }
+        db.resourceDao().update(
+            resource.copy(
+                totalUnits = duration,
+                currentUnit = watched,
+                contentDurationMinutes = duration,
+                isCompleted = duration > 0 && watched >= duration - 0.5,
+            ),
+        )
+    }
+
     // ------------------------------------------------------------- availability
     suspend fun saveBasicAvailability(
         projectId: Long,
         weeklyTarget: Double,
         rows: List<Pair<Int, Double>>,
         bonusEnabled: Boolean = true,
+        recovery: RecoveryPolicy? = null,
     ) = db.withTransaction {
         val now = System.currentTimeMillis()
         val existing = db.availabilityDao().getProfile(projectId)
-        val profile = (existing ?: AvailabilityProfileEntity(projectId = projectId)).copy(
+        var profile = (existing ?: AvailabilityProfileEntity(projectId = projectId)).copy(
             mode = "BASIC",
             weeklyTargetHours = weeklyTarget.coerceIn(0.0, 24.0 * 7),
             bonusEnabled = bonusEnabled,
             updatedAt = now,
         )
+        // Saving availability and the recovery window together keeps the wizard
+        // and Availability screen to a single write.
+        recovery?.let { profile = profile.withPolicy(it) }
         val profileId = if (existing == null) db.availabilityDao().insertProfile(profile)
         else {
             db.availabilityDao().updateProfile(profile)
@@ -992,61 +2287,475 @@ class PrepRepository(
     }
 
     // ------------------------------------------------------------- planning
-    suspend fun generatePlan(projectId: Long, fromDate: LocalDate = Dates.today()): PlanResult {
-        val snapshot = loadSnapshot(projectId) ?: throw IllegalStateException("Project not found.")
-        val projectStart = Dates.parse(snapshot.project.startDate) ?: fromDate
-        val projectEnd = Dates.parse(snapshot.project.endDate) ?: fromDate
-        val start = maxOf(fromDate, projectStart)
+    suspend fun generatePlan(projectId: Long, fromDate: LocalDate = Dates.today()): PlanResult =
+        withContext(Dispatchers.Default) {
+            val snapshot = loadSnapshot(projectId) ?: throw IllegalStateException("Project not found.")
+            val projectStart = Dates.parse(snapshot.project.startDate) ?: fromDate
+            val projectEnd = Dates.parse(snapshot.project.endDate) ?: fromDate
+            val start = maxOf(fromDate, projectStart)
 
-        val now = System.currentTimeMillis()
-        var profile = snapshot.profile
-        var weekly = snapshot.weeklyAvailability
-        if (profile == null) {
-            val profileId = db.availabilityDao().insertProfile(
-                AvailabilityProfileEntity(projectId = projectId, weeklyTargetHours = 20.0, updatedAt = now),
+            val now = System.currentTimeMillis()
+            var profile = snapshot.profile
+            var weekly = snapshot.weeklyAvailability
+            if (profile == null) {
+                val profileId = db.availabilityDao().insertProfile(
+                    AvailabilityProfileEntity(projectId = projectId, weeklyTargetHours = 20.0, updatedAt = now),
+                )
+                db.availabilityDao().upsertWeekly(defaultWeekly(profileId))
+                profile = db.availabilityDao().getProfile(projectId)
+                weekly = profile?.let { db.availabilityDao().getWeekly(it.id) } ?: emptyList()
+            }
+
+            val window = DateWindow(start, projectEnd)
+            val capacities = CapacityEngine.capacitiesForWindow(
+                profile, weekly, snapshot.shifts, snapshot.overrides, window,
             )
-            db.availabilityDao().upsertWeekly(defaultWeekly(profileId))
-            profile = db.availabilityDao().getProfile(projectId)
-            weekly = profile?.let { db.availabilityDao().getWeekly(it.id) } ?: emptyList()
+
+            val lockedBlocks = snapshot.blocks.filter {
+                it.isLocked && it.status == BlockStatus.PENDING.name &&
+                    (Dates.parse(it.date)?.let { d -> !d.isBefore(start) } == true)
+            }
+            // Recovery blocks already placed are real work: they reduce the day
+            // and the topic's remaining minutes. But they are *not* subtracted
+            // from usable capacity here, because the recovery window itself
+            // accounts for them (otherwise the reserve would be counted twice).
+            val recoveryLocked = lockedBlocks.filter { it.isRecovery }
+            val otherLocked = lockedBlocks.filter { !it.isRecovery }
+            val lockedByDate = otherLocked.groupBy { it.date }.mapValues { (_, v) -> v.sumOf { it.plannedMinutes } }
+            val lockedByTopic = lockedBlocks.filter { it.topicId != null }
+                .groupBy { it.topicId!! }.mapValues { (_, v) -> v.sumOf { it.plannedMinutes } }
+            val existingRecoveryByDate = recoveryLocked
+                .groupBy { it.date }
+                .mapValues { (_, v) -> v.sumOf { it.plannedMinutes } }
+                .mapKeys { Dates.parse(it.key) ?: start }
+
+            val usable = PlanningEngine.usableCapacity(capacities.values.toList(), snapshot.settings, lockedByDate.mapKeys { Dates.parse(it.key) ?: start })
+            val actualByTopic = snapshot.sessions
+                .filter { it.status != SessionStatus.SKIPPED.name && it.actualMinutes > 0 }
+                .groupBy { it.topicId }.mapValues { (_, v) -> v.sumOf { it.actualMinutes } }
+
+            val result = PlanningEngine.buildPlan(
+                PlanningEngine.Input(
+                    project = snapshot.project,
+                    topics = snapshot.topics,
+                    subjects = snapshot.subjects,
+                    phases = snapshot.phases,
+                    capacities = usable,
+                    settings = snapshot.settings,
+                    fromDate = start,
+                    actualMinutesByTopic = actualByTopic,
+                    lockedMinutesByTopic = lockedByTopic,
+                    totalLockedMinutes = otherLocked.sumOf { it.plannedMinutes },
+                    recovery = RecoveryPolicy.from(profile),
+                    existingRecoveryByDate = existingRecoveryByDate,
+                ),
+            )
+            persistPlan(snapshot, result, start)
+            result
         }
-
-        val window = DateWindow(start, projectEnd)
-        val capacities = CapacityEngine.capacitiesForWindow(
-            profile, weekly, snapshot.shifts, snapshot.overrides, window,
-        )
-
-        val lockedBlocks = snapshot.blocks.filter {
-            it.isLocked && it.status == BlockStatus.PENDING.name &&
-                (Dates.parse(it.date)?.let { d -> !d.isBefore(start) } == true)
-        }
-        val lockedByDate = lockedBlocks.groupBy { it.date }.mapValues { (_, v) -> v.sumOf { it.plannedMinutes } }
-        val lockedByTopic = lockedBlocks.filter { it.topicId != null }
-            .groupBy { it.topicId!! }.mapValues { (_, v) -> v.sumOf { it.plannedMinutes } }
-
-        val usable = PlanningEngine.usableCapacity(capacities.values.toList(), snapshot.settings, lockedByDate.mapKeys { Dates.parse(it.key) ?: start })
-        val actualByTopic = snapshot.sessions
-            .filter { it.status != SessionStatus.SKIPPED.name && it.actualMinutes > 0 }
-            .groupBy { it.topicId }.mapValues { (_, v) -> v.sumOf { it.actualMinutes } }
-
-        val result = PlanningEngine.buildPlan(
-            PlanningEngine.Input(
-                project = snapshot.project,
-                topics = snapshot.topics,
-                subjects = snapshot.subjects,
-                phases = snapshot.phases,
-                capacities = usable,
-                settings = snapshot.settings,
-                fromDate = start,
-                actualMinutesByTopic = actualByTopic,
-                lockedMinutesByTopic = lockedByTopic,
-                totalLockedMinutes = lockedBlocks.sumOf { it.plannedMinutes },
-            ),
-        )
-        persistPlan(snapshot, result, start)
-        return result
-    }
 
     suspend fun reschedule(projectId: Long): PlanResult = generatePlan(projectId, Dates.today())
+
+    // ------------------------------------------------------- weekly recovery
+    suspend fun recoveryPolicy(projectId: Long): RecoveryPolicy =
+        RecoveryPolicy.from(db.availabilityDao().getProfile(projectId))
+
+    suspend fun saveRecoveryPolicy(projectId: Long, policy: RecoveryPolicy) = db.withTransaction {
+        val now = System.currentTimeMillis()
+        val existing = db.availabilityDao().getProfile(projectId)
+        val base = existing ?: AvailabilityProfileEntity(projectId = projectId, updatedAt = now)
+        val updated = base.withPolicy(policy).copy(updatedAt = now)
+        if (existing == null) db.availabilityDao().insertProfile(updated)
+        else db.availabilityDao().updateProfile(updated)
+        invalidate()
+    }
+
+    /** Read-only preview for the Home banner and the recovery screen. */
+    suspend fun recoveryPreview(
+        projectId: Long,
+        today: LocalDate = Dates.today(),
+    ): RecoveryPreview? = withContext(Dispatchers.Default) {
+        loadSnapshot(projectId)?.let { RecoveryEngine.preview(it, today) }
+    }
+
+    /**
+     * Records a "not now": the banner stays quiet for the rest of the day and
+     * nothing in the plan changes.
+     */
+    suspend fun dismissRecovery(projectId: Long, today: LocalDate = Dates.today()) {
+        val snapshot = loadSnapshot(projectId) ?: return
+        val policy = RecoveryPolicy.from(snapshot.profile)
+        if (!policy.active) return
+        val weekStartDay = snapshot.settings.weekStartDay.coerceIn(1, 7)
+        val target = RecoveryEngine.targetWeekStart(
+            today, weekStartDay, policy, Dates.parse(snapshot.project.endDate),
+        )
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            val existing = db.planDao().getReviewForTarget(projectId, Dates.format(target))
+            when {
+                existing == null -> db.planDao().insertReview(
+                    WeeklyReviewEntity(
+                        projectId = projectId,
+                        sourceWeekStartDate = Dates.format(target.minusWeeks(1)),
+                        targetWeekStartDate = Dates.format(target),
+                        status = "DISMISSED",
+                        notes = "Postponed by the user.",
+                        createdAt = now,
+                        updatedAt = now,
+                    ),
+                )
+                existing.status != "SETTLED" -> db.planDao().updateReview(
+                    existing.copy(status = "DISMISSED", notes = "Postponed by the user.", updatedAt = now),
+                )
+            }
+        }
+        invalidate()
+    }
+
+    /**
+     * Closes the pending carry-over work without placing it. Topics and future
+     * plans are untouched; the shield balance and streak reset to zero.
+     */
+    suspend fun skipRecovery(projectId: Long, today: LocalDate = Dates.today()): RecoverySettlement {
+        val snapshot = loadSnapshot(projectId) ?: throw IllegalStateException("Project not found.")
+        val preview = RecoveryEngine.preview(snapshot, today)
+            ?: throw IllegalStateException("Weekly recovery is off for this project.")
+        val now = System.currentTimeMillis()
+        val review = db.withTransaction {
+            val planDao = db.planDao()
+            val skipIds = preview.carryItems.map { it.sourceBlockId } + preview.ignoredBlocks.map { it.first }
+            val blocks = planDao.getAllBlocks(projectId).associateBy { it.id }
+            skipIds.forEach { id ->
+                val block = blocks[id] ?: return@forEach
+                if (block.status == BlockStatus.PENDING.name && !block.isLocked) {
+                    planDao.updateBlock(
+                        block.copy(
+                            status = BlockStatus.SKIPPED.name,
+                            note = appendNote(block.note, "closed in weekly review"),
+                        ),
+                    )
+                }
+            }
+            val existing = planDao.getReviewForTarget(projectId, Dates.format(preview.targetWeekStart))
+            val row = if (existing?.status == "SETTLED") {
+                // A settled week can still have overflow carry left over. Closing
+                // those blocks must not erase the settlement's placement, shield
+                // or streak record.
+                existing.copy(
+                    notes = appendNote(
+                        existing.notes,
+                        "Closed ${skipIds.size} remaining missed block(s).",
+                    ),
+                    updatedAt = now,
+                )
+            } else {
+                (existing ?: WeeklyReviewEntity(
+                    projectId = projectId,
+                    sourceWeekStartDate = Dates.format(preview.sourceWeekStart),
+                    targetWeekStartDate = Dates.format(preview.targetWeekStart),
+                    createdAt = now,
+                    updatedAt = now,
+                )).copy(
+                    status = "DISMISSED",
+                    plannedMinutes = preview.plannedMinutes,
+                    completedMinutes = preview.completedMinutes,
+                    carriedMinutes = preview.carryMinutes,
+                    placedMinutes = 0,
+                    overflowMinutes = 0,
+                    reservedMinutes = preview.reservedMinutes,
+                    batches = (existing?.batches ?: 0) + 1,
+                    shieldSpent = false,
+                    shieldEarned = false,
+                    streakAfter = 0,
+                    clean = preview.cleanSourceWeek,
+                    notes = appendNote(existing?.notes ?: "", "Skipped the weekly review."),
+                    updatedAt = now,
+                )
+            }
+            if (existing == null) {
+                val id = planDao.insertReview(row)
+                planDao.getReviews(projectId).first { it.id == id }
+            } else {
+                planDao.updateReview(row)
+                row
+            }
+        }
+        invalidate()
+        return if (review.status == "SETTLED") {
+            RecoverySettlement.fromReview(review)
+        } else {
+            RecoverySettlement(
+                review = review,
+                placedMinutes = 0,
+                overflowMinutes = 0,
+                shieldSpent = false,
+                shieldEarned = false,
+                streakAfter = 0,
+            )
+        }
+    }
+
+    /**
+     * Accepts a recovery review: creates locked recovery blocks inside the
+     * window, closes the source blocks, spends at most one shield per target
+     * week and records the review. Placement is recomputed here; a preview is
+     * never trusted as the write source.
+     */
+    suspend fun settleRecovery(
+        projectId: Long,
+        today: LocalDate = Dates.today(),
+        includeSourceBlockIds: Set<Long>? = null,
+        allowWithoutShield: Boolean = false,
+        recordWhenNothing: Boolean = false,
+    ): RecoverySettlement {
+        val snapshot = loadSnapshot(projectId) ?: throw IllegalStateException("Project not found.")
+        val preview = RecoveryEngine.preview(snapshot, today)
+            ?: throw IllegalStateException("Weekly recovery is off for this project.")
+        val selected = preview.carryItems.filter {
+            includeSourceBlockIds == null || it.sourceBlockId in includeSourceBlockIds
+        }
+        if (selected.isEmpty() && !recordWhenNothing) {
+            throw IllegalStateException("There is no unfinished work to recover.")
+        }
+        val minBlock = snapshot.settings.minStudyBlockMinutes
+        val (plannedPlacements, plannedOverflow) = RecoveryEngine.place(selected, preview.slots, minBlock)
+        if (plannedPlacements.isEmpty() && plannedOverflow > 0) {
+            throw RecoveryWindowFullException(plannedOverflow)
+        }
+
+        val now = System.currentTimeMillis()
+        val weekStartDay = snapshot.settings.weekStartDay.coerceIn(1, 7)
+        val target = preview.targetWeekStart
+        val source = preview.sourceWeekStart
+
+        val settlement = db.withTransaction {
+            val planDao = db.planDao()
+            val targetText = Dates.format(target)
+            val existing = planDao.getReviewForTarget(projectId, targetText)
+            if (recordWhenNothing && selected.isEmpty() && existing != null &&
+                (existing.status == "SETTLED" ||
+                    (existing.status == "DISMISSED" && existing.batches > 0))
+            ) {
+                return@withTransaction RecoverySettlement.fromReview(existing)
+            }
+            val currentBlocks = planDao.getAllBlocks(projectId).associateBy { it.id }
+            val events = planDao.getShieldEvents(projectId)
+            val sourceText = Dates.format(source)
+            val spentThisWeek = events.any {
+                it.type == ShieldEngine.TYPE_SPENT && it.weekStartDate == targetText
+            }
+            val earnedAlready = events.any {
+                it.type == ShieldEngine.TYPE_EARNED && it.weekStartDate == sourceText
+            }
+
+            // Re-validate the selection against current state: a block edited or
+            // ticked while the screen was open must not be moved again.
+            val stillOpen = selected.filter { item ->
+                val block = currentBlocks[item.sourceBlockId]
+                block != null && block.status == BlockStatus.PENDING.name && !block.isLocked
+            }
+            val dropped = selected.size - stillOpen.size
+            val (placements, overflow) = if (stillOpen.isEmpty()) {
+                emptyList<com.preppilot.app.domain.RecoveryPlacement>() to 0
+            } else {
+                RecoveryEngine.place(stillOpen, preview.slots, minBlock)
+            }
+            val carried = stillOpen.sumOf { it.minutes }
+            val placed = placements.sumOf { it.minutes }
+
+            if (placed == 0 && !recordWhenNothing && selected.isNotEmpty()) {
+                // Blocked by the re-validation (everything changed underneath).
+                throw IllegalStateException("The unfinished work changed while the review was open. Reopen it.")
+            }
+
+            var shieldSpent = false
+            var shieldEarned = false
+            val balance = ShieldEngine.balance(events)
+            if (placed > 0) {
+                if (balance <= 0 && !spentThisWeek && !allowWithoutShield) {
+                    throw ShieldRequiredException(target)
+                }
+                if (balance > 0 && !spentThisWeek) {
+                    planDao.insertShieldEvent(
+                        RecoveryShieldEventEntity(
+                            projectId = projectId,
+                            type = ShieldEngine.TYPE_SPENT,
+                            reason = "Recovery week of ${Dates.pretty(target)}",
+                            weekStartDate = targetText,
+                            createdAt = now,
+                        ),
+                    )
+                    shieldSpent = true
+                }
+                placements.forEach { placement ->
+                    planDao.insertBlock(
+                        DailyPlanBlockEntity(
+                            projectId = projectId,
+                            date = Dates.format(placement.date),
+                            topicId = placement.topicId,
+                            label = placement.label,
+                            kind = placement.kind,
+                            plannedMinutes = placement.minutes,
+                            status = BlockStatus.PENDING.name,
+                            isLocked = true,
+                            note = "Recovered from week of ${Dates.pretty(source)}",
+                            createdAt = now,
+                            isRecovery = true,
+                        ),
+                    )
+                }
+                val placedBySource = placements.groupBy { it.sourceBlockId }
+                stillOpen.forEach { item ->
+                    val block = currentBlocks[item.sourceBlockId] ?: return@forEach
+                    val targetDate = placedBySource[item.sourceBlockId]?.firstOrNull()?.date
+                    if (targetDate != null) {
+                        planDao.updateBlock(
+                            block.copy(
+                                status = BlockStatus.MOVED.name,
+                                note = appendNote(block.note, "recovered to ${Dates.pretty(targetDate)}"),
+                            ),
+                        )
+                    }
+                    // Unplaced work stays PENDING so it can be recovered later.
+                }
+            }
+
+            val firstBatch = existing == null || existing.batches == 0
+            val previousStreak = snapshot.reviews
+                .firstOrNull { it.targetWeekStartDate == Dates.format(source) }
+                ?.streakAfter ?: 0
+            var streak = existing?.streakAfter ?: previousStreak
+            var clean = existing?.clean ?: false
+            if (firstBatch) {
+                clean = ShieldEngine.isCleanWeek(snapshot.blocks, snapshot.sessions, source, weekStartDay)
+                val canEarn = clean && balance < ShieldEngine.MAX_SHIELDS && !earnedAlready &&
+                    ShieldEngine.roll(projectId, source, balance, previousStreak)
+                if (canEarn) {
+                    planDao.insertShieldEvent(
+                        RecoveryShieldEventEntity(
+                            projectId = projectId,
+                            type = ShieldEngine.TYPE_EARNED,
+                            reason = "Clean week of ${Dates.pretty(source)}",
+                            weekStartDate = Dates.format(source),
+                            createdAt = now,
+                        ),
+                    )
+                    shieldEarned = true
+                }
+                streak = ShieldEngine.streakAfter(
+                    previousStreak = previousStreak,
+                    cleanSourceWeek = clean,
+                    placedMinutes = placed,
+                    shieldSpent = shieldSpent || spentThisWeek,
+                    shieldAlreadySpentThisWeek = spentThisWeek,
+                    sourceWeekHadPlan = preview.sourceWeekHadPlan,
+                )
+            }
+
+            val totalCarried = (existing?.carriedMinutes ?: 0) + carried
+            val totalPlaced = (existing?.placedMinutes ?: 0) + placed
+            val row = (existing ?: WeeklyReviewEntity(
+                projectId = projectId,
+                sourceWeekStartDate = Dates.format(source),
+                targetWeekStartDate = targetText,
+                createdAt = now,
+                updatedAt = now,
+            )).copy(
+                status = "SETTLED",
+                plannedMinutes = preview.plannedMinutes,
+                completedMinutes = preview.completedMinutes,
+                carriedMinutes = totalCarried,
+                placedMinutes = totalPlaced,
+                overflowMinutes = (totalCarried - totalPlaced).coerceAtLeast(0),
+                reservedMinutes = preview.reservedMinutes,
+                batches = (existing?.batches ?: 0) + 1,
+                shieldSpent = (existing?.shieldSpent ?: false) || shieldSpent,
+                shieldEarned = (existing?.shieldEarned ?: false) || shieldEarned || earnedAlready,
+                streakAfter = streak,
+                clean = clean,
+                placementsJson = mergePlacements(existing?.placementsJson, placements, now),
+                notes = buildString {
+                    if (dropped > 0) append("$dropped block(s) changed while the review was open. ")
+                    if (overflow > 0) append("${Dates.formatMinutes(overflow)} did not fit. ")
+                },
+                updatedAt = now,
+            )
+            val saved = if (existing == null) {
+                val id = planDao.insertReview(row)
+                planDao.getReviews(projectId).first { it.id == id }
+            } else {
+                planDao.updateReview(row)
+                row
+            }
+            RecoverySettlement(
+                review = saved,
+                placedMinutes = totalPlaced,
+                overflowMinutes = row.overflowMinutes,
+                shieldSpent = row.shieldSpent,
+                shieldEarned = row.shieldEarned,
+                streakAfter = streak,
+            )
+        }
+        invalidate()
+        return settlement
+    }
+
+    /**
+     * Records a clean week (or any check-in with no carry) so the streak and
+     * shield roll progress even when there is nothing to recover.
+     */
+    suspend fun settleCleanWeek(
+        projectId: Long,
+        today: LocalDate = Dates.today(),
+    ): RecoverySettlement {
+        val snapshot = loadSnapshot(projectId) ?: throw IllegalStateException("Project not found.")
+        val preview = RecoveryEngine.preview(snapshot, today)
+            ?: throw IllegalStateException("Weekly recovery is off for this project.")
+        if (preview.hasWork) {
+            throw IllegalStateException(
+                "There is unfinished work to recover; use the weekly recovery review.",
+            )
+        }
+        preview.existingReview?.let { existing ->
+            if (existing.status == "SETTLED" ||
+                (existing.status == "DISMISSED" && existing.batches > 0)
+            ) {
+                return RecoverySettlement.fromReview(existing)
+            }
+        }
+        return settleRecovery(
+            projectId = projectId,
+            today = today,
+            includeSourceBlockIds = emptySet(),
+            recordWhenNothing = true,
+        )
+    }
+
+    private fun appendNote(existing: String, addition: String): String =
+        if (existing.isBlank()) addition else "$existing · $addition"
+
+    private fun mergePlacements(
+        existingJson: String?,
+        placements: List<com.preppilot.app.domain.RecoveryPlacement>,
+        batchAt: Long,
+    ): String {
+        val array = runCatching {
+            if (existingJson.isNullOrBlank()) org.json.JSONArray() else org.json.JSONArray(existingJson)
+        }.getOrElse { org.json.JSONArray() }
+        placements.forEach { placement ->
+            array.put(
+                org.json.JSONObject()
+                    .put("date", Dates.format(placement.date))
+                    .put("topicId", placement.topicId)
+                    .put("kind", placement.kind)
+                    .put("minutes", placement.minutes)
+                    .put("sourceBlockId", placement.sourceBlockId)
+                    .put("batchAt", batchAt),
+            )
+        }
+        return array.toString()
+    }
 
     suspend fun clearFuturePlan(projectId: Long, fromDate: LocalDate = Dates.today()) {
         val weekStart = Dates.format(Dates.weekStart(fromDate))

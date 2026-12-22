@@ -16,3 +16,6 @@ local.properties
 
 # Generated signing artefacts
 dist/*.idsig
+
+# OpenCode test artifacts (screenshots)
+.opencode/

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.PlayCircle
@@ -58,6 +60,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -80,11 +86,14 @@ import com.preppilot.app.domain.PlanResult
 import com.preppilot.app.domain.PlanningEngine
 import com.preppilot.app.domain.Priority
 import com.preppilot.app.domain.ProjectSnapshot
+import com.preppilot.app.domain.RecoveryPolicy
+import com.preppilot.app.domain.RecoveryWindowMode
 import com.preppilot.app.domain.ResourceType
 import com.preppilot.app.ui.components.BannerTone
 import com.preppilot.app.ui.components.DateField
 import com.preppilot.app.ui.components.InfoBanner
 import com.preppilot.app.ui.components.KeyValueRow
+import com.preppilot.app.ui.components.RecoveryWindowCard
 import com.preppilot.app.ui.components.SectionCard
 import com.preppilot.app.ui.components.NumberField
 import com.preppilot.app.ui.components.Pill
@@ -196,7 +205,7 @@ fun WizardScreen(
             Column(
                 Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(rememberScrollState()).imePadding()
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -243,23 +252,41 @@ private fun WizardProgress(step: Int, onStep: (Int) -> Unit) {
     ) {
         (1..6).forEach { i ->
             val active = i <= step
+            val title = STEP_TITLES.getOrElse(i) { "Step $i" }
             Box(
                 Modifier
                     .weight(1f)
-                    .height(5.dp)
-                    .background(
-                        if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                        RoundedCornerShape(999.dp),
-                    )
-                    .clickable(enabled = i < step) { onStep(i) },
-            )
+                    .height(48.dp)
+                    .clickable(enabled = i < step, role = Role.Button) { onStep(i) }
+                    .semantics {
+                        contentDescription = "Step $i of 6: $title"
+                        if (i < step) {
+                            stateDescription = "Completed. Double tap to return to this step."
+                        } else if (i == step) {
+                            stateDescription = "Current step"
+                        } else {
+                            stateDescription = "Not started"
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .background(
+                            if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            RoundedCornerShape(999.dp),
+                        ),
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun WizardBottomBar(step: Int, busy: Boolean, onSkip: () -> Unit, onContinue: () -> Unit) {
-    Surface(tonalElevation = 3.dp) {
+    Surface(tonalElevation = 3.dp, modifier = Modifier.imePadding()) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -478,7 +505,7 @@ private fun AddPhaseDialog(
         title = { Text("Examination stage") },
         text = {
             Column(
-                Modifier.verticalScroll(rememberScrollState()),
+                Modifier.verticalScroll(rememberScrollState()).imePadding(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 OutlinedTextField(name, { name = it }, label = { Text("Stage name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -742,6 +769,8 @@ private fun AddSubjectDialog(
 @Composable
 private fun ResourcesStep(snapshot: ProjectSnapshot?, vm: WizardViewModel) {
     var showAdd by remember { mutableStateOf(false) }
+    var showSubjectPlaylist by remember { mutableStateOf(false) }
+    var playlistEditTarget by remember { mutableStateOf<StudyResourceEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<StudyResourceEntity?>(null) }
 
     Text(
@@ -756,7 +785,7 @@ private fun ResourcesStep(snapshot: ProjectSnapshot?, vm: WizardViewModel) {
         Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
             Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    if (resource.type == "VIDEO" || resource.type == "PLAYLIST") Icons.Filled.PlayCircle else Icons.Filled.MenuBook,
+                    if (ResourceType.from(resource.type).isTimeBased) Icons.Filled.PlayCircle else Icons.Filled.MenuBook,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.secondary,
                 )
@@ -772,14 +801,19 @@ private fun ResourcesStep(snapshot: ProjectSnapshot?, vm: WizardViewModel) {
                     if (resource.totalUnits > 0) {
                         Text(
                             "${resource.currentUnit.roundToInt()} / ${resource.totalUnits.roundToInt()} " +
-                                if (resource.type == "BOOK" || resource.type == "PDF") "pages" else "minutes",
+                                ResourceType.from(resource.type).progressUnit,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
+                if (resource.type == "PLAYLIST" && resource.topicId == null) {
+                    IconButton(onClick = { playlistEditTarget = resource }) {
+                        Icon(Icons.Filled.Edit, contentDescription = "Edit ${resource.title}", tint = MaterialTheme.colorScheme.primary)
+                    }
+                }
                 IconButton(onClick = { deleteTarget = resource }) {
-                    Icon(Icons.Filled.Delete, contentDescription = "Remove resource", tint = MaterialTheme.colorScheme.error)
+                    Icon(Icons.Filled.Delete, contentDescription = "Remove ${resource.title}", tint = MaterialTheme.colorScheme.error)
                 }
             }
         }
@@ -796,6 +830,15 @@ private fun ResourcesStep(snapshot: ProjectSnapshot?, vm: WizardViewModel) {
         Spacer(Modifier.width(8.dp))
         Text("Add resource")
     }
+    OutlinedButton(
+        onClick = { showSubjectPlaylist = true },
+        enabled = !(snapshot?.activeSubjects.isNullOrEmpty()),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Icon(Icons.Filled.Add, contentDescription = null)
+        Spacer(Modifier.width(8.dp))
+        Text("Add subject playlist with topic durations")
+    }
 
     if (showAdd) {
         AddResourceDialog(
@@ -804,6 +847,29 @@ private fun ResourcesStep(snapshot: ProjectSnapshot?, vm: WizardViewModel) {
             onAdd = { type, title, topicId, units, url, author, estimate, done ->
                 vm.addResource(type, title, topicId, units, url, author, estimate, done)
                 showAdd = false
+            },
+        )
+    }
+    if (showSubjectPlaylist) {
+        AddSubjectPlaylistDialog(
+            snapshot = snapshot,
+            onDismiss = { showSubjectPlaylist = false },
+            onAdd = { subjectId, title, url, durations ->
+                vm.addSubjectPlaylist(subjectId, title, url, durations) {
+                    showSubjectPlaylist = false
+                }
+            },
+        )
+    }
+    playlistEditTarget?.let { resource ->
+        EditSubjectPlaylistDialog(
+            resource = resource,
+            snapshot = snapshot,
+            onDismiss = { playlistEditTarget = null },
+            onSave = { title, url, durations ->
+                vm.updateSubjectPlaylist(resource, title, url, durations) {
+                    playlistEditTarget = null
+                }
             },
         )
     }
@@ -837,18 +903,14 @@ private fun AddResourceDialog(
     var author by rememberSaveable { mutableStateOf("") }
     var estimate by rememberSaveable { mutableStateOf("") }
     val topics = snapshot?.activeTopics ?: emptyList()
-    val unitLabel = when (type) {
-        ResourceType.VIDEO, ResourceType.PLAYLIST -> "Total minutes"
-        ResourceType.BOOK, ResourceType.PDF -> "Total pages"
-        else -> "Total units (optional)"
-    }
+    val unitLabel = type.totalUnitLabel
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add study resource") },
         text = {
             Column(
-                Modifier.verticalScroll(rememberScrollState()),
+                Modifier.verticalScroll(rememberScrollState()).imePadding(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 SelectField(
@@ -868,16 +930,14 @@ private fun AddResourceDialog(
                     placeholder = "Choose a topic",
                 )
                 NumberField(unitLabel, units, { units = it })
-                if (type == ResourceType.VIDEO || type == ResourceType.PLAYLIST || type == ResourceType.OTHER) {
-                    OutlinedTextField(url, { url = it }, label = { Text("URL (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                }
-                if (type == ResourceType.BOOK) {
+                OutlinedTextField(url, { url = it }, label = { Text("URL or reference (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (type == ResourceType.TEXTBOOK || type == ResourceType.REFERENCE_BOOK || type == ResourceType.EBOOK) {
                     OutlinedTextField(author, { author = it }, label = { Text("Author (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 }
                 NumberField("Estimated study minutes (optional)", estimate, { estimate = it })
                 if (type == ResourceType.PLAYLIST) {
                     Text(
-                        "After adding the playlist, open it from the Syllabus → Topic screen to add videos manually or via the optional import.",
+                        "For a whole-subject playlist with per-topic durations, use 'Add subject playlist with topic durations'. You can edit it from this list later.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -930,6 +990,18 @@ private fun AvailabilityStep(snapshot: ProjectSnapshot?, vm: WizardViewModel, on
     var deductSleep by rememberSaveable(profile?.id) { mutableStateOf(profile?.deductSleep ?: true) }
     var deductRoutine by rememberSaveable(profile?.id) { mutableStateOf(profile?.deductRoutine ?: true) }
     var deductCommute by rememberSaveable(profile?.id) { mutableStateOf(profile?.deductCommute ?: true) }
+
+    val initialPolicy = profile?.let { RecoveryPolicy.from(it) } ?: RecoveryPolicy.default
+    var recoveryEnabled by rememberSaveable(profile?.id) { mutableStateOf(initialPolicy.enabled) }
+    var recoveryMode by rememberSaveable(profile?.id) { mutableStateOf(initialPolicy.mode.name) }
+    var recoveryPct by rememberSaveable(profile?.id) { mutableStateOf(initialPolicy.pctLabel()) }
+    var recoveryDay by rememberSaveable(profile?.id) { mutableStateOf(initialPolicy.dayOfWeek) }
+    val recoveryPolicy = RecoveryPolicy(
+        enabled = recoveryEnabled,
+        mode = RecoveryWindowMode.from(recoveryMode),
+        reservePct = recoveryPct.toDouble(),
+        dayOfWeek = recoveryDay,
+    )
 
     Text(
         "Tell PrepPilot how much time you realistically have. The capacity model never borrows from sleep or fixed commitments to make a plan fit.",
@@ -1050,6 +1122,21 @@ private fun AvailabilityStep(snapshot: ProjectSnapshot?, vm: WizardViewModel, on
     val days = previewRows.map { row ->
         CapacityEngine.dayCapacity(previewProfile, previewRows, emptyList(), null, LocalDate.now().with(java.time.DayOfWeek.of(row.dayOfWeek)))
     }
+    val usableWeekMinutes = snapshot?.settings?.let { settings ->
+        PlanningEngine.usableCapacity(days, settings).values.sum()
+    } ?: (total * 60).toInt()
+
+    RecoveryWindowCard(
+        policy = recoveryPolicy,
+        weeklyUsableMinutes = usableWeekMinutes,
+        onPolicyChange = { updated ->
+            val normalised = updated.normalised()
+            recoveryEnabled = normalised.enabled
+            recoveryMode = normalised.mode.name
+            recoveryPct = normalised.pctLabel()
+            recoveryDay = normalised.dayOfWeek
+        },
+    )
     Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)) {
         Column(Modifier.padding(14.dp)) {
             Text(
@@ -1096,6 +1183,7 @@ private fun AvailabilityStep(snapshot: ProjectSnapshot?, vm: WizardViewModel, on
                 deductSleep = deductSleep,
                 deductRoutine = deductRoutine,
                 deductCommute = deductCommute,
+                recovery = recoveryPolicy,
                 onDone = onSaved,
             )
         },
@@ -1320,3 +1408,134 @@ private fun parseTime(value: String): Int? {
 }
 
 private fun formatTime(minutes: Int): String = "%02d:%02d".format(minutes / 60, minutes % 60)
+
+private fun formatDurationMinutes(minutes: Double): String {
+    if (minutes <= 0) return "0"
+    val wholeHours = (minutes / 60).toInt()
+    val remaining = minutes - wholeHours * 60
+    return when {
+        wholeHours > 0 && remaining < 0.01 -> "${wholeHours}h"
+        wholeHours > 0 -> "${wholeHours}h ${remaining.roundToInt()}m"
+        else -> "${minutes.roundToInt()}m"
+    }
+}
+
+@Composable
+private fun EditSubjectPlaylistDialog(
+    resource: StudyResourceEntity,
+    snapshot: ProjectSnapshot?,
+    onDismiss: () -> Unit,
+    onSave: (String, String?, String) -> Unit,
+) {
+    var title by rememberSaveable(resource.id) { mutableStateOf(resource.title) }
+    var url by rememberSaveable(resource.id) { mutableStateOf(resource.url.orEmpty()) }
+    val initialDurations = remember(resource.id, snapshot?.videos) {
+        snapshot?.videos
+            ?.filter { it.resourceId == resource.id && it.topicId != null }
+            ?.sortedBy { it.orderIndex }
+            ?.joinToString("\n") { video ->
+                val topicName = snapshot.topic(video.topicId)?.name ?: video.title
+                "$topicName | ${formatDurationMinutes(video.durationMinutes)}"
+            }
+            .orEmpty()
+    }
+    var durations by rememberSaveable(resource.id) { mutableStateOf(initialDurations) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit subject playlist") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    snapshot?.subject(resource.subjectId)?.name ?: "Subject playlist",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                OutlinedTextField(title, { title = it }, label = { Text("Playlist title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(url, { url = it }, label = { Text("Playlist URL (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    durations,
+                    { durations = it },
+                    label = { Text("Topic durations (one per line)") },
+                    placeholder = { Text("Topic name | 1h 30m") },
+                    minLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Add, remove or reorder topic lines to update videos. Existing watch progress is preserved for topics that remain. Use 90, 90m, 1.5h or 1h 30m.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(title, url, durations) },
+                enabled = title.isNotBlank() && durations.isNotBlank(),
+            ) { Text("Save playlist") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun AddSubjectPlaylistDialog(
+    snapshot: ProjectSnapshot?,
+    onDismiss: () -> Unit,
+    onAdd: (Long, String, String?, String) -> Unit,
+) {
+    val subjects = snapshot?.activeSubjects ?: emptyList()
+    val topics = snapshot?.activeTopics ?: emptyList()
+    var subjectId by remember { mutableStateOf(subjects.firstOrNull()?.id) }
+    var title by rememberSaveable { mutableStateOf("") }
+    var url by rememberSaveable { mutableStateOf("") }
+    var durations by rememberSaveable(subjectId) { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add subject playlist") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SelectField(
+                    label = "Subject",
+                    options = subjects,
+                    selected = subjects.firstOrNull { it.id == subjectId },
+                    display = { it.name },
+                    onSelect = { subjectId = it.id },
+                )
+                OutlinedTextField(title, { title = it }, label = { Text("Playlist title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(url, { url = it }, label = { Text("Playlist URL (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    durations,
+                    { durations = it },
+                    label = { Text("Topic durations (one per line: Topic | 2h 15m)") },
+                    placeholder = { Text("Syllogism | 2h 15m\nInequality | 1h 30m") },
+                    minLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Durations may be written as minutes (90) or hours/minutes (1h 30m). Unknown durations can be left blank.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (error != null) Text(error!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val id = subjectId
+                if (id == null) error = "Choose a subject first."
+                else if (title.isBlank()) error = "Enter a playlist title."
+                else onAdd(id, title, url, durations)
+            }) { Text("Add playlist") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}

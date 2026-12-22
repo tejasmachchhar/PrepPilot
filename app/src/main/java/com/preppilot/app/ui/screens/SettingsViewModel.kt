@@ -86,6 +86,8 @@ class SettingsViewModel(
         behindToleranceHours: Double,
         inactivityDays: Int,
         maxDailyMinutes: Int,
+        dailyTopicFocusLimit: Int,
+        minStudyBlockMinutes: Int,
         accuracyWeak: Double,
         accuracyStrong: Double,
         minQuestions: Int,
@@ -120,6 +122,14 @@ class SettingsViewModel(
             _message.value = "Daily study cap must be between 30 minutes and 24 hours."
             return
         }
+        if (dailyTopicFocusLimit !in 1..10) {
+            _message.value = "Daily topic focus must be between 1 and 10 topics."
+            return
+        }
+        if (minStudyBlockMinutes !in 15..240) {
+            _message.value = "Minimum study block must be between 15 and 240 minutes."
+            return
+        }
         if (accuracyWeak !in 0.0..100.0 || accuracyStrong !in 0.0..100.0 || accuracyWeak >= accuracyStrong) {
             _message.value = "Weak accuracy must be lower than strong accuracy, both between 0 and 100."
             return
@@ -143,6 +153,8 @@ class SettingsViewModel(
                         behindToleranceHours = behindToleranceHours,
                         inactivityDays = inactivityDays,
                         maxDailyMinutes = maxDailyMinutes,
+                        dailyTopicFocusLimit = dailyTopicFocusLimit,
+                        minStudyBlockMinutes = minStudyBlockMinutes,
                         accuracyWeak = accuracyWeak,
                         accuracyStrong = accuracyStrong,
                         minQuestionsForAccuracy = minQuestions,

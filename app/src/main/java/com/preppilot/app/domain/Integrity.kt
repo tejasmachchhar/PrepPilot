@@ -78,7 +78,11 @@ object IntegrityChecker {
             }
             val weekEnd = Dates.parse(plan.weekStartDate)?.plusDays(6)
             if (weekEnd != null) {
-                val blocks = snapshot.blocks.filter { it.date in plan.weekStartDate..Dates.format(weekEnd) && it.status != BlockStatus.MOVED.name }
+                // Recovery blocks are not part of the generated content plan.
+                val blocks = snapshot.blocks.filter {
+                    it.date in plan.weekStartDate..Dates.format(weekEnd) &&
+                        it.status != BlockStatus.MOVED.name && !it.isRecovery
+                }
                 val blockHours = blocks.sumOf { it.plannedMinutes } / 60.0
                 if (plan.plannedHours > 0 && abs(blockHours - plan.plannedHours) > 0.2) {
                     issues += info(
@@ -139,10 +143,11 @@ object IntegrityChecker {
             if (resource.currentUnit < 0) {
                 issues += error("Negative resource position", "\"${resource.title}\" has a negative position.", "Resources")
             }
-            if (resource.totalUnits <= 0 && resource.type in listOf("VIDEO", "PLAYLIST", "BOOK", "PDF")) {
+            val resourceType = ResourceType.from(resource.type)
+            if (resource.totalUnits <= 0 && (resourceType.isTimeBased || resourceType.isPageBased || resourceType.isQuestionBased || resourceType.isCardBased)) {
                 issues += info(
                     "Resource has no content size",
-                    "\"${resource.title}\" cannot show completion until its total minutes/pages are set.",
+                    "\"${resource.title}\" cannot show completion until its total ${resourceType.progressUnit} are set.",
                     "Resources",
                 )
             }
@@ -150,6 +155,37 @@ object IntegrityChecker {
         snapshot.videos.filter { it.durationMinutes > 0 && it.watchedMinutes > it.durationMinutes + 0.01 }.forEach { video ->
             issues += warning("Video progress exceeds duration", "\"${video.title}\" watched more than its duration.", "Resources")
         }
+        snapshot.resources.forEach { resource ->
+            if (resource.topicId != null && snapshot.topics.none { it.id == resource.topicId }) {
+                issues += info(
+                    "Material references a removed topic",
+                    "\"${resource.title}\" keeps its history but its topic is no longer in the syllabus.",
+                    "Resources",
+                )
+            }
+        }
+
+        // Import identity: duplicate AI keys would make incremental matching ambiguous.
+        snapshot.subjects.filter { !it.importedKey.isNullOrBlank() }
+            .groupBy { it.importedKey }
+            .filterValues { it.size > 1 }
+            .forEach { (key, duplicates) ->
+                issues += warning(
+                    "Duplicate subject import key",
+                    "'$key' is used by ${duplicates.size} subjects. A later import cannot match them reliably.",
+                    "Import",
+                )
+            }
+        snapshot.topics.filter { !it.importedKey.isNullOrBlank() }
+            .groupBy { it.importedKey }
+            .filterValues { it.size > 1 }
+            .forEach { (key, duplicates) ->
+                issues += warning(
+                    "Duplicate topic import key",
+                    "'$key' is used by ${duplicates.size} topics. A later import cannot match them reliably.",
+                    "Import",
+                )
+            }
 
         // Mocks and errors.
         snapshot.mocks.forEach { mock ->
@@ -179,6 +215,88 @@ object IntegrityChecker {
             val steps = snapshot.masterySteps.filter { it.templateId == template.id }
             if (steps.isEmpty()) {
                 issues += warning("Template without cycles", "\"${template.name}\" has no mastery cycles.", "Mastery")
+            }
+        }
+
+        // Weekly recovery: report-only checks, never repair.
+        val weekStartDay = snapshot.settings.weekStartDay.coerceIn(1, 7)
+        snapshot.reviews.forEach { review ->
+            val target = Dates.parse(review.targetWeekStartDate)
+            if (target == null) {
+                issues += warning(
+                    "Recovery review has an invalid target week",
+                    "Review ${review.id} has target '${review.targetWeekStartDate}'.",
+                    "Recovery",
+                )
+            } else if (target != Dates.weekStart(target, weekStartDay)) {
+                issues += warning(
+                    "Recovery review target is not a week start",
+                    "${Dates.pretty(target)} is not the configured start of a week.",
+                    "Recovery",
+                )
+            }
+            if (review.status == "SETTLED" &&
+                abs((review.placedMinutes + review.overflowMinutes) - review.carriedMinutes) > 1
+            ) {
+                issues += warning(
+                    "Recovery minutes do not reconcile",
+                    "Week of ${review.targetWeekStartDate}: carried ${Dates.formatMinutes(review.carriedMinutes)}, " +
+                        "placed ${Dates.formatMinutes(review.placedMinutes)}, overflow ${Dates.formatMinutes(review.overflowMinutes)}.",
+                    "Recovery",
+                )
+            }
+            if (review.streakAfter < 0) {
+                issues += error("Negative recovery streak", "Streak is ${review.streakAfter} for ${review.targetWeekStartDate}.", "Recovery")
+            }
+            if (review.placedMinutes > 0 && target != null) {
+                val placedOnDevice = snapshot.blocks
+                    .filter { block ->
+                        block.isRecovery &&
+                            Dates.parse(block.date)?.let { it in Dates.weekDays(target) } == true
+                    }
+                    .sumOf { it.plannedMinutes }
+                if (abs(placedOnDevice - review.placedMinutes) > 1) {
+                    issues += warning(
+                        "Recovery blocks do not match the review",
+                        "Week of ${review.targetWeekStartDate}: blocks total ${Dates.formatMinutes(placedOnDevice)}, " +
+                            "review placed ${Dates.formatMinutes(review.placedMinutes)}.",
+                        "Recovery",
+                    )
+                }
+            }
+        }
+        snapshot.blocks.filter { it.isRecovery }.groupBy { block ->
+            Dates.parse(block.date)?.let { Dates.weekStart(it, weekStartDay) }
+        }.forEach { (weekStart, blocks) ->
+            if (weekStart == null) return@forEach
+            val settled = snapshot.reviews.any {
+                it.status == "SETTLED" && it.targetWeekStartDate == Dates.format(weekStart)
+            }
+            if (!settled) {
+                issues += info(
+                    "Recovery blocks without a settlement",
+                    "Week of ${Dates.format(weekStart)} has ${blocks.size} recovery block(s) but no settled review.",
+                    "Recovery",
+                )
+            }
+        }
+        if (snapshot.reviews.isNotEmpty() || snapshot.shieldEvents.isNotEmpty()) {
+            val earned = snapshot.shieldEvents.count { it.type == ShieldEngine.TYPE_EARNED }
+            val spent = snapshot.shieldEvents.count { it.type == ShieldEngine.TYPE_SPENT }
+            val balance = ShieldEngine.balance(snapshot.shieldEvents)
+            if (balance != (earned - spent).coerceAtLeast(0)) {
+                issues += warning(
+                    "Shield balance is capped",
+                    "Earned $earned, spent $spent, usable balance $balance (cap ${ShieldEngine.MAX_SHIELDS}).",
+                    "Recovery",
+                )
+            }
+            if (earned > 0 && spent > earned) {
+                issues += warning(
+                    "More shields spent than earned",
+                    "$spent shield(s) spent but only $earned earned.",
+                    "Recovery",
+                )
             }
         }
 

@@ -44,6 +44,10 @@ object PlanningEngine {
         val actualMinutesByTopic: Map<Long, Int> = emptyMap(),
         val lockedMinutesByTopic: Map<Long, Int> = emptyMap(),
         val totalLockedMinutes: Int = 0,
+        /** Weekly recovery window. Disabled keeps the pre-recovery behaviour. */
+        val recovery: RecoveryPolicy = RecoveryPolicy.disabled,
+        /** Recovery minutes already placed, used only for reporting the window. */
+        val existingRecoveryByDate: Map<LocalDate, Int> = emptyMap(),
     )
 
     fun buildPlan(input: Input): PlanResult {
@@ -77,7 +81,35 @@ object PlanningEngine {
             .filterValues { it > 0 }
             .toSortedMap()
 
-        val weeks = usableDates.keys
+        // Weekly recovery holds a named slice of each week free. Everything
+        // below schedules against `contentByDate`; `input.capacities` stays the
+        // pre-recovery capacity used by tests and the availability preview.
+        val recoveryWeeks = if (input.recovery.active) {
+            RecoveryWindows.forWeeks(
+                usableByDate = usableDates,
+                weekStartDay = input.settings.weekStartDay,
+                policy = input.recovery,
+                existingRecoveryByDate = input.existingRecoveryByDate,
+                projectStart = Dates.parse(input.project.startDate),
+                projectEnd = projectEnd,
+                minBlockMinutes = input.settings.minStudyBlockMinutes,
+            )
+        } else {
+            emptyList()
+        }
+        val contentByDate: Map<LocalDate, Int> = if (recoveryWeeks.isEmpty()) {
+            usableDates
+        } else {
+            val merged = usableDates.toMutableMap()
+            recoveryWeeks.forEach { week ->
+                week.contentMinutesByDate.forEach { (date, minutes) ->
+                    if (merged.containsKey(date)) merged[date] = minutes
+                }
+            }
+            merged.filterValues { it > 0 }.toSortedMap()
+        }
+
+        val weeks = contentByDate.keys
             .groupBy { Dates.weekStart(it, input.settings.weekStartDay) }
             .toSortedMap()
 
@@ -95,20 +127,30 @@ object PlanningEngine {
                     )
                 } ?: 1.0
             }
-            val weekCap = dates.sumOf { input.capacities[it] ?: 0 }
+            val weekCap = dates.sumOf { contentByDate[it] ?: 0 }
             val allocated = weightedAllocate(weekCap, remaining, weekWeights)
             if (allocated.isEmpty()) continue
 
-            val capByDate = dates.associateWith { input.capacities[it] ?: 0 }
+            val capByDate = dates.associateWith { contentByDate[it] ?: 0 }
             val blocks = mutableListOf<PlannedBlock>()
             var weekLearning = 0
             var weekPractice = 0
             var weekRevision = 0
 
-            for ((topicId, weekMinutes) in allocated) {
-                if (weekMinutes <= 0) continue
+            val focusLimit = input.settings.dailyTopicFocusLimit.coerceIn(1, 10)
+            val minBlockMinutes = input.settings.minStudyBlockMinutes.coerceIn(15, 24 * 60)
+            val topicDayMinutes = allocateFocusedDays(
+                topics = allocated.map { it.key to it.value },
+                capacityByDate = capByDate,
+                focusLimit = focusLimit,
+                minBlockMinutes = minBlockMinutes,
+                prerequisiteByTopic = activeTopics
+                    .mapNotNull { topic -> topic.prerequisiteTopicId?.let { topic.id to it } }
+                    .toMap(),
+            )
+            for ((topicId, perDay) in topicDayMinutes) {
+                if (perDay.isEmpty()) continue
                 val topic = topicById[topicId] ?: continue
-                val perDay = distributeAcrossDays(weekMinutes, capByDate)
                 for ((date, minutes) in perDay) {
                     if (minutes <= 0) continue
                     val learning = (minutes * learningRatio).roundToInt().coerceIn(0, minutes)
@@ -161,7 +203,7 @@ object PlanningEngine {
             .filterKeys { it in activeTopicIds }.values.sum().coerceAtLeast(0)
         val coveredLockedMinutes = input.lockedMinutesByTopic
             .filterKeys { it in activeTopicIds }.values.sum().coerceAtLeast(0)
-        val totalAvailableMinutes = usableDates.values.sum()
+        val totalAvailableMinutes = contentByDate.values.sum()
         val scheduledWithLocked = totalScheduled + input.totalLockedMinutes
         // Capacities arrive already reduced by utilisation and buffer in the repository.
         val effectiveAvailable = totalAvailableMinutes
@@ -220,11 +262,38 @@ object PlanningEngine {
             suggestions = suggestions,
         )
 
+        val recoverySummary = if (!input.recovery.active) {
+            null
+        } else {
+            val firstWindowWeek = recoveryWeeks.firstOrNull { it.reservedMinutes > 0 }
+            if (firstWindowWeek != null) {
+                warnings += "Recovery window reserves ${Dates.formatMinutes(firstWindowWeek.reservedMinutes)} " +
+                    "each week; content gets ${Dates.formatMinutes(firstWindowWeek.contentMinutes)}."
+            }
+            recoveryWeeks.forEach { warnings += it.warnings }
+            RecoverySummary(
+                enabled = true,
+                mode = input.recovery.mode.name,
+                reservePct = input.recovery.reservePct,
+                reservedMinutes = recoveryWeeks.sumOf { it.reservedMinutes },
+                contentMinutes = recoveryWeeks.sumOf { it.contentMinutes },
+                weeks = recoveryWeeks.map { week ->
+                    RecoveryWeekSummary(
+                        weekStart = week.weekStart,
+                        reservedMinutes = week.windowMinutes,
+                        contentMinutes = week.contentMinutes,
+                        windowDates = week.windowDates,
+                    )
+                },
+            )
+        }
+
         return PlanResult(
             projectId = input.project.id,
             weeks = weekResults,
             feasibility = feasibility,
-            warnings = warnings,
+            warnings = warnings.distinct(),
+            recovery = recoverySummary,
         )
     }
 
@@ -295,6 +364,108 @@ object PlanningEngine {
             pool -= used
         }
         return result
+    }
+
+    /**
+     * Allocates topic minutes to days while limiting the number of distinct
+     * topics per day. Topics are scheduled in priority order and concentrated
+     * into meaningful blocks instead of being scattered as tiny fragments.
+     */
+    fun allocateFocusedDays(
+        topics: List<Pair<Long, Int>>,
+        capacityByDate: Map<LocalDate, Int>,
+        focusLimit: Int = 3,
+        minBlockMinutes: Int = 45,
+        prerequisiteByTopic: Map<Long, Long> = emptyMap(),
+    ): Map<Long, Map<LocalDate, Int>> {
+        val result = topics.associate { (topicId, _) -> topicId to mutableMapOf<LocalDate, Int>() }
+        val dayRemaining = capacityByDate.toMutableMap()
+        val dayTopics = capacityByDate.keys.associateWith { mutableSetOf<Long>() }.toMutableMap()
+        val limit = focusLimit.coerceIn(1, 10)
+        val minimum = minBlockMinutes.coerceIn(15, 24 * 60)
+        val topicIds = topics.map { it.first }.toSet()
+        val minutesById = topics.toMap()
+
+        for (topicId in topologicalTopicOrder(topicIds, prerequisiteByTopic)) {
+            val minutes = minutesById[topicId] ?: continue
+            if (minutes <= 0) continue
+            val prerequisite = prerequisiteByTopic[topicId]?.takeIf { it in topicIds }
+            val prerequisiteDays = prerequisite?.let { result[it]?.keys }
+            // A dependent topic cannot start until its prerequisite has work
+            // scheduled. If the prerequisite did not fit, neither can this one.
+            if (prerequisite != null && prerequisiteDays.isNullOrEmpty()) continue
+            val earliestDay = prerequisiteDays?.maxOrNull()?.plusDays(1)
+
+            var remaining = minutes
+            val orderedDays = capacityByDate.keys.sortedWith(
+                compareBy<LocalDate> { dayTopics[it]?.size ?: 0 }
+                    .thenByDescending { dayRemaining[it] ?: 0 },
+            )
+            for (day in orderedDays) {
+                if (remaining <= 0) break
+                if (earliestDay != null && day.isBefore(earliestDay)) continue
+                val capacity = dayRemaining[day] ?: 0
+                if (capacity <= 0) continue
+                if (topicId !in (dayTopics[day] ?: emptySet()) && (dayTopics[day]?.size ?: 0) >= limit) continue
+                val maxAssign = min(remaining, capacity)
+                val assign = when {
+                    maxAssign >= minimum -> maxAssign
+                    remaining <= minimum -> maxAssign
+                    capacity < minimum -> maxAssign
+                    else -> 0
+                }
+                if (assign <= 0) continue
+                result[topicId]!![day] = (result[topicId]!![day] ?: 0) + assign
+                dayRemaining[day] = capacity - assign
+                remaining -= assign
+                dayTopics[day]!!.add(topicId)
+            }
+
+            // Fallback: use any remaining capacity so the topic is not dropped,
+            // even if the preferred focus limit has already been reached.
+            if (remaining > 0) {
+                val fallbackDays = capacityByDate.keys.sortedByDescending { dayRemaining[it] ?: 0 }
+                for (day in fallbackDays) {
+                    if (remaining <= 0) break
+                    if (earliestDay != null && day.isBefore(earliestDay)) continue
+                    val capacity = dayRemaining[day] ?: 0
+                    if (capacity <= 0) continue
+                    val assign = min(remaining, capacity)
+                    if (assign <= 0) continue
+                    result[topicId]!![day] = (result[topicId]!![day] ?: 0) + assign
+                    dayRemaining[day] = capacity - assign
+                    remaining -= assign
+                    dayTopics[day]!!.add(topicId)
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Orders topics so each prerequisite appears before the topics that depend
+     * on it. Unknown references and cycles are tolerated: a cycle keeps the
+     * original order rather than dropping work.
+     */
+    internal fun topologicalTopicOrder(
+        topicIds: Set<Long>,
+        prerequisiteByTopic: Map<Long, Long>,
+    ): List<Long> {
+        val ordered = mutableListOf<Long>()
+        val visiting = mutableSetOf<Long>()
+        val visited = mutableSetOf<Long>()
+
+        fun visit(id: Long) {
+            if (id in visited || id in visiting) return
+            visiting += id
+            val prerequisite = prerequisiteByTopic[id]
+            if (prerequisite != null && prerequisite in topicIds) visit(prerequisite)
+            visiting -= id
+            if (visited.add(id)) ordered += id
+        }
+
+        topicIds.forEach { visit(it) }
+        return ordered
     }
 
     /** Spreads topic minutes over days in proportion to each day's usable time. */

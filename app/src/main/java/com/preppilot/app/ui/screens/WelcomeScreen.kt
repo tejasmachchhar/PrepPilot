@@ -24,12 +24,20 @@ import androidx.compose.material.icons.filled.EventAvailable
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -41,14 +49,18 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
+import com.preppilot.app.ui.components.DateField
 import com.preppilot.app.ui.theme.PrepBlue
 import com.preppilot.app.ui.theme.PrepNavy
+import java.time.LocalDate
 
 @Composable
 fun WelcomeScreen(
     onStartSetup: () -> Unit,
     onRestoreBackup: () -> Unit,
+    onImportWithAi: (String, LocalDate) -> Unit = { _, _ -> },
 ) {
+    var showAiSetup by rememberSaveable { mutableStateOf(false) }
     val insets = WindowInsets.statusBars.asPaddingValues()
     Box(
         Modifier
@@ -102,6 +114,22 @@ fun WelcomeScreen(
             )
             Spacer(Modifier.height(26.dp))
             Button(
+                onClick = { showAiSetup = true },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Icon(Icons.Filled.AutoGraph, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Import my syllabus with AI")
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Paste an assistant's reply and PrepPilot builds the structure for you.",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.78f),
+            )
+            Spacer(Modifier.height(10.dp))
+            FilledTonalButton(
                 onClick = onStartSetup,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -151,6 +179,70 @@ fun WelcomeScreen(
             )
         }
     }
+
+    if (showAiSetup) {
+        AiSetupDialog(
+            onDismiss = { showAiSetup = false },
+            onConfirm = { name, date ->
+                showAiSetup = false
+                onImportWithAi(name, date)
+            },
+        )
+    }
+}
+
+/**
+ * The only information collected before the AI import: a working exam name and
+ * a target date. Both are prefilled and can be edited later, so this never asks
+ * for identity twice.
+ */
+@Composable
+private fun AiSetupDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String, LocalDate) -> Unit,
+) {
+    var examName by rememberSaveable { mutableStateOf("") }
+    var examDate by rememberSaveable { mutableStateOf(LocalDate.now().plusWeeks(12)) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Import my syllabus with AI") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "PrepPilot creates a project first, then asks you to copy a research " +
+                        "prompt and paste the AI's reply. Nothing is sent to a server.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = examName,
+                    onValueChange = { examName = it },
+                    label = { Text("Exam name (optional)") },
+                    placeholder = { Text("My exam") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                DateField(
+                    label = "Exam date (sets the plan end)",
+                    date = examDate,
+                    onDate = { examDate = it },
+                )
+                Text(
+                    "You can change both values in the import form.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(examName.trim(), examDate) }) {
+                Text("Create and import")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 @Composable

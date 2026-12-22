@@ -39,6 +39,8 @@ interface BackupDao {
     @Query("SELECT * FROM app_settings") suspend fun settings(): List<AppSettingsEntity>
     @Query("SELECT * FROM notification_records") suspend fun notifications(): List<NotificationRecordEntity>
     @Query("SELECT * FROM sync_metadata") suspend fun syncMetadata(): List<SyncMetadataEntity>
+    @Query("SELECT * FROM weekly_reviews") suspend fun weeklyReviews(): List<WeeklyReviewEntity>
+    @Query("SELECT * FROM recovery_shield_events") suspend fun recoveryShields(): List<RecoveryShieldEventEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putProjects(rows: List<ProjectEntity>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putPhases(rows: List<ExamPhaseEntity>)
@@ -68,12 +70,16 @@ interface BackupDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putSettings(rows: List<AppSettingsEntity>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putNotifications(rows: List<NotificationRecordEntity>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putSyncMetadata(rows: List<SyncMetadataEntity>)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putWeeklyReviews(rows: List<WeeklyReviewEntity>)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putRecoveryShields(rows: List<RecoveryShieldEventEntity>)
 
     @Query("DELETE FROM topic_mastery_progress") suspend fun clearMasteryProgress()
     @Query("DELETE FROM mock_section_scores") suspend fun clearSections()
     @Query("DELETE FROM error_log") suspend fun clearErrors()
     @Query("DELETE FROM mock_tests") suspend fun clearMocks()
     @Query("DELETE FROM study_sessions") suspend fun clearSessions()
+    @Query("DELETE FROM recovery_shield_events") suspend fun clearShieldEvents()
+    @Query("DELETE FROM weekly_reviews") suspend fun clearWeeklyReviews()
     @Query("DELETE FROM daily_plan_blocks") suspend fun clearBlocks()
     @Query("DELETE FROM topic_weekly_allocations") suspend fun clearAllocations()
     @Query("DELETE FROM weekly_study_plans") suspend fun clearPlans()

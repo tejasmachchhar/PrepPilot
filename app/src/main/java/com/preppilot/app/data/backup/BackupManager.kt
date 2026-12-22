@@ -29,7 +29,9 @@ import com.preppilot.app.data.db.TopicMasteryProgressEntity
 import com.preppilot.app.data.db.TopicWeeklyAllocationEntity
 import com.preppilot.app.data.db.VideoItemEntity
 import com.preppilot.app.data.db.WeeklyAvailabilityEntity
+import com.preppilot.app.data.db.WeeklyReviewEntity
 import com.preppilot.app.data.db.WeeklyStudyPlanEntity
+import com.preppilot.app.data.db.RecoveryShieldEventEntity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -54,7 +56,7 @@ data class RestoreResult(
 object BackupManager {
 
     const val FORMAT = "preppilot-backup"
-    const val VERSION = 1
+    const val VERSION = 3
     const val APP = "PrepPilot Android 1.0.0"
 
     suspend fun exportJson(db: PrepDatabase): String {
@@ -88,6 +90,8 @@ object BackupManager {
         data.put("settings", JSONArray().apply { dao.settings().forEach { put(it.toJson()) } })
         data.put("notifications", JSONArray().apply { dao.notifications().forEach { put(it.toJson()) } })
         data.put("syncMetadata", JSONArray().apply { dao.syncMetadata().forEach { put(it.toJson()) } })
+        data.put("weeklyReviews", JSONArray().apply { dao.weeklyReviews().forEach { put(it.toJson()) } })
+        data.put("recoveryShields", JSONArray().apply { dao.recoveryShields().forEach { put(it.toJson()) } })
 
         val root = JSONObject()
         root.put("format", FORMAT)
@@ -111,6 +115,9 @@ object BackupManager {
         }
         val data = root.optJSONObject("data") ?: throw IllegalArgumentException("Backup contains no data section.")
         val warnings = mutableListOf<String>()
+        if (version < 3) {
+            warnings += "This backup predates weekly recovery; recovery history is empty and existing projects start with the window off."
+        }
 
         val projects = data.array("projects").map { it.toProject() }
         val phases = data.array("examPhases").map { it.toPhase() }
@@ -140,6 +147,8 @@ object BackupManager {
         val settings = data.array("settings").map { it.toSettings() }
         val notifications = data.array("notifications").map { it.toNotification() }
         val sync = data.array("syncMetadata").map { it.toSync() }
+        val reviews = data.array("weeklyReviews").map { it.toWeeklyReview() }
+        val shields = data.array("recoveryShields").map { it.toRecoveryShield() }
 
         if (projects.isEmpty()) {
             throw IllegalArgumentException("Backup has no projects. Restore was cancelled.")
@@ -177,6 +186,8 @@ object BackupManager {
         val cleanMocks = mocks.filter { it.projectId in projectIds }
         val cleanSections = sections.filter { it.mockId in mockIds }
         val cleanErrors = errors.filter { it.projectId in projectIds }
+        val cleanReviews = reviews.filter { it.projectId in projectIds }
+        val cleanShields = shields.filter { it.projectId in projectIds }
 
         if (cleanSessions.size != sessions.size) {
             warnings += "${sessions.size - cleanSessions.size} session(s) referenced missing projects and were skipped."
@@ -193,6 +204,8 @@ object BackupManager {
             dao.clearErrors()
             dao.clearMocks()
             dao.clearSessions()
+            dao.clearShieldEvents()
+            dao.clearWeeklyReviews()
             dao.clearBlocks()
             dao.clearAllocations()
             dao.clearPlans()
@@ -245,6 +258,8 @@ object BackupManager {
             dao.putSettings(settings)
             dao.putNotifications(notifications)
             dao.putSyncMetadata(sync)
+            dao.putWeeklyReviews(cleanReviews)
+            dao.putRecoveryShields(cleanShields)
         }
 
         return RestoreResult(projects = projects.size, sessions = cleanSessions.size, warnings = warnings)
@@ -331,6 +346,8 @@ object BackupManager {
         put("startDate", startDate); put("endDate", endDate); put("language", language)
         put("colorArgb", colorArgb); put("priority", priority); put("isArchived", isArchived)
         put("onboardingStep", onboardingStep); putNullable("planGeneratedAt", planGeneratedAt)
+        putNullable("examAuthority", examAuthority); putNullable("targetPost", targetPost)
+        putNullable("notificationUrl", notificationUrl)
         put("createdAt", createdAt); put("updatedAt", updatedAt)
     }
 
@@ -341,12 +358,14 @@ object BackupManager {
         colorArgb = optLong("colorArgb", 0xFF0F2A56), priority = optInt("priority", 2),
         isArchived = optBoolean("isArchived", false), onboardingStep = optInt("onboardingStep", 7),
         planGeneratedAt = nullableLong("planGeneratedAt"), createdAt = optLong("createdAt"),
-        updatedAt = optLong("updatedAt"),
+        updatedAt = optLong("updatedAt"), examAuthority = nullableString("examAuthority"),
+        targetPost = nullableString("targetPost"), notificationUrl = nullableString("notificationUrl"),
     )
 
     private fun ExamPhaseEntity.toJson() = JSONObject().apply {
         put("id", id); put("projectId", projectId); put("name", name); put("examDate", examDate)
-        putNullable("prepDeadline", prepDeadline); put("totalQuestions", totalQuestions)
+        putNullable("prepDeadline", prepDeadline); putNullable("importedKey", importedKey)
+        put("totalQuestions", totalQuestions)
         put("maxMarks", maxMarks); put("durationMinutes", durationMinutes)
         put("marksPerCorrect", marksPerCorrect); put("negativeMarking", negativeMarking)
         put("sectionsJson", sectionsJson); put("orderIndex", orderIndex)
@@ -366,12 +385,16 @@ object BackupManager {
         put("id", id); put("projectId", projectId); putNullable("phaseId", phaseId); putNullable("importedKey", importedKey); put("name", name)
         put("priority", priority); putNullable("colorArgb", colorArgb); put("orderIndex", orderIndex)
         put("isActive", isActive); put("notes", notes)
+        putNullable("importedNotes", importedNotes); put("userEditedFields", userEditedFields)
+        put("origin", origin)
     }
 
     private fun JSONObject.toSubject() = SubjectEntity(
         id = optLong("id"), projectId = optLong("projectId"), phaseId = nullableLong("phaseId"),
         importedKey = nullableString("importedKey"), name = optString("name"), priority = optInt("priority", 2), colorArgb = nullableLong("colorArgb"),
         orderIndex = optInt("orderIndex"), isActive = optBoolean("isActive", true), notes = optString("notes"),
+        importedNotes = nullableString("importedNotes"), userEditedFields = optString("userEditedFields"),
+        origin = optString("origin", "MANUAL"),
     )
 
     private fun TopicEntity.toJson() = JSONObject().apply {
@@ -388,6 +411,8 @@ object BackupManager {
         putNullable("prerequisiteTopicId", prerequisiteTopicId)
         put("orderIndex", orderIndex); put("isActive", isActive)
         putNullable("deletedAt", deletedAt); put("createdAt", createdAt)
+        putNullable("importedNotes", importedNotes); put("userEditedFields", userEditedFields)
+        put("origin", origin)
     }
 
     private fun JSONObject.toTopic() = TopicEntity(
@@ -403,20 +428,23 @@ object BackupManager {
         masteryTemplateId = nullableLong("masteryTemplateId"),
         prerequisiteTopicId = nullableLong("prerequisiteTopicId"), orderIndex = optInt("orderIndex"),
         isActive = optBoolean("isActive", true), deletedAt = nullableLong("deletedAt"),
-        createdAt = optLong("createdAt"),
+        createdAt = optLong("createdAt"), importedNotes = nullableString("importedNotes"),
+        userEditedFields = optString("userEditedFields"), origin = optString("origin", "MANUAL"),
     )
 
     private fun SubtopicEntity.toJson() = JSONObject().apply {
         put("id", id); put("topicId", topicId); putNullable("importedKey", importedKey)
         put("name", name); putNullable("difficulty", difficulty)
         put("estimatedHours", estimatedHours); put("isCompleted", isCompleted); put("orderIndex", orderIndex)
+        putNullable("importedNotes", importedNotes); put("userEditedFields", userEditedFields)
     }
 
     private fun JSONObject.toSubtopic() = SubtopicEntity(
         id = optLong("id"), topicId = optLong("topicId"), name = optString("name"),
         importedKey = nullableString("importedKey"), difficulty = nullableString("difficulty"),
         estimatedHours = optDouble("estimatedHours"), isCompleted = optBoolean("isCompleted"),
-        orderIndex = optInt("orderIndex"),
+        orderIndex = optInt("orderIndex"), importedNotes = nullableString("importedNotes"),
+        userEditedFields = optString("userEditedFields"),
     )
 
     private fun MasteryTemplateEntity.toJson() = JSONObject().apply {
@@ -445,6 +473,11 @@ object BackupManager {
         put("importedAt", importedAt); put("status", status); put("sourceCount", sourceCount)
         put("topicCount", topicCount); put("subtopicCount", subtopicCount)
         put("warningCount", warningCount); put("errorCount", errorCount); put("notes", notes)
+        put("mode", mode); putNullable("sessionId", sessionId); put("materialCount", materialCount)
+        put("createdCount", createdCount); put("updatedCount", updatedCount)
+        put("unchangedCount", unchangedCount); put("skippedCount", skippedCount)
+        put("supersededCount", supersededCount); putNullable("promptTemplateId", promptTemplateId)
+        putNullable("promptTemplateVersion", promptTemplateVersion)
     }
 
     private fun JSONObject.toSyllabusImport() = SyllabusImportEntity(
@@ -453,6 +486,12 @@ object BackupManager {
         sourceCount = optInt("sourceCount"), topicCount = optInt("topicCount"),
         subtopicCount = optInt("subtopicCount"), warningCount = optInt("warningCount"),
         errorCount = optInt("errorCount"), notes = optString("notes"),
+        mode = optString("mode", "INITIAL"), sessionId = nullableLong("sessionId"),
+        materialCount = optInt("materialCount"), createdCount = optInt("createdCount"),
+        updatedCount = optInt("updatedCount"), unchangedCount = optInt("unchangedCount"),
+        skippedCount = optInt("skippedCount"), supersededCount = optInt("supersededCount"),
+        promptTemplateId = nullableString("promptTemplateId"),
+        promptTemplateVersion = nullableInt("promptTemplateVersion"),
     )
 
     private fun JSONObject.toTemplate() = MasteryTemplateEntity(
@@ -493,6 +532,10 @@ object BackupManager {
         put("videoRatio", videoRatio); put("isCompleted", isCompleted)
         putNullable("lastAccessAt", lastAccessAt); put("metadataJson", metadataJson)
         put("createdAt", createdAt)
+        putNullable("importedKey", importedKey); putNullable("importedNotes", importedNotes)
+        putNullable("sourceIdsJson", sourceIdsJson); putNullable("provenance", provenance)
+        putNullable("confidence", confidence); put("userEditedFields", userEditedFields)
+        put("origin", origin); putNullable("lastImportedAt", lastImportedAt)
     }
 
     private fun JSONObject.toResource() = StudyResourceEntity(
@@ -505,21 +548,27 @@ object BackupManager {
         estimatedStudyMinutes = nullableDouble("estimatedStudyMinutes"),
         videoRatio = optDouble("videoRatio", 1.0), isCompleted = optBoolean("isCompleted"),
         lastAccessAt = nullableLong("lastAccessAt"), metadataJson = optString("metadataJson", "{}"),
-        createdAt = optLong("createdAt"),
+        createdAt = optLong("createdAt"), importedKey = nullableString("importedKey"),
+        importedNotes = nullableString("importedNotes"), sourceIdsJson = nullableString("sourceIdsJson"),
+        provenance = nullableString("provenance"), confidence = nullableString("confidence"),
+        userEditedFields = optString("userEditedFields"), origin = optString("origin", "MANUAL"),
+        lastImportedAt = nullableLong("lastImportedAt"),
     )
 
     private fun VideoItemEntity.toJson() = JSONObject().apply {
-        put("id", id); put("resourceId", resourceId); put("title", title); putNullable("url", url)
+        put("id", id); put("resourceId", resourceId); putNullable("topicId", topicId)
+        put("title", title); putNullable("url", url)
         put("durationMinutes", durationMinutes); put("watchedMinutes", watchedMinutes)
         put("isCompleted", isCompleted); put("orderIndex", orderIndex)
-        putNullable("lastWatchedAt", lastWatchedAt)
+        putNullable("lastWatchedAt", lastWatchedAt); putNullable("importedKey", importedKey)
     }
 
     private fun JSONObject.toVideo() = VideoItemEntity(
         id = optLong("id"), resourceId = optLong("resourceId"), title = optString("title"),
-        url = nullableString("url"), durationMinutes = optDouble("durationMinutes"),
-        watchedMinutes = optDouble("watchedMinutes"), isCompleted = optBoolean("isCompleted"),
-        orderIndex = optInt("orderIndex"), lastWatchedAt = nullableLong("lastWatchedAt"),
+        topicId = nullableLong("topicId"), url = nullableString("url"),
+        durationMinutes = optDouble("durationMinutes"), watchedMinutes = optDouble("watchedMinutes"),
+        isCompleted = optBoolean("isCompleted"), orderIndex = optInt("orderIndex"),
+        lastWatchedAt = nullableLong("lastWatchedAt"), importedKey = nullableString("importedKey"),
     )
 
     private fun ResourceProgressEntity.toJson() = JSONObject().apply {
@@ -543,6 +592,9 @@ object BackupManager {
         put("bonusEnabled", bonusEnabled); putNullable("workStartMinute", workStartMinute)
         putNullable("workEndMinute", workEndMinute); put("shiftDaysMask", shiftDaysMask)
         put("updatedAt", updatedAt)
+        put("recoveryEnabled", recoveryEnabled); put("recoveryMode", recoveryMode)
+        put("recoveryReservePct", recoveryReservePct)
+        put("recoveryDayOfWeek", recoveryDayOfWeek)
     }
 
     private fun JSONObject.toProfile() = AvailabilityProfileEntity(
@@ -555,6 +607,11 @@ object BackupManager {
         bonusEnabled = optBoolean("bonusEnabled", true), workStartMinute = nullableInt("workStartMinute"),
         workEndMinute = nullableInt("workEndMinute"), shiftDaysMask = optInt("shiftDaysMask"),
         updatedAt = optLong("updatedAt"),
+        // v2 backups predate recovery; keep it off for restored projects.
+        recoveryEnabled = optBoolean("recoveryEnabled", false),
+        recoveryMode = optString("recoveryMode", "WEEKEND"),
+        recoveryReservePct = optDouble("recoveryReservePct", 10.0),
+        recoveryDayOfWeek = optInt("recoveryDayOfWeek", 0),
     )
 
     private fun WeeklyAvailabilityEntity.toJson() = JSONObject().apply {
@@ -626,6 +683,7 @@ object BackupManager {
         put("id", id); put("projectId", projectId); put("date", date); putNullable("topicId", topicId)
         put("label", label); put("kind", kind); put("plannedMinutes", plannedMinutes)
         put("status", status); put("isLocked", isLocked); put("note", note); put("createdAt", createdAt)
+        put("isRecovery", isRecovery)
     }
 
     private fun JSONObject.toBlock() = DailyPlanBlockEntity(
@@ -633,6 +691,46 @@ object BackupManager {
         topicId = nullableLong("topicId"), label = optString("label"), kind = optString("kind", "LEARNING"),
         plannedMinutes = optInt("plannedMinutes"), status = optString("status", "PENDING"),
         isLocked = optBoolean("isLocked"), note = optString("note"), createdAt = optLong("createdAt"),
+        isRecovery = optBoolean("isRecovery", false),
+    )
+
+    private fun WeeklyReviewEntity.toJson() = JSONObject().apply {
+        put("id", id); put("projectId", projectId)
+        put("sourceWeekStartDate", sourceWeekStartDate)
+        put("targetWeekStartDate", targetWeekStartDate)
+        put("status", status); put("plannedMinutes", plannedMinutes)
+        put("completedMinutes", completedMinutes); put("carriedMinutes", carriedMinutes)
+        put("placedMinutes", placedMinutes); put("overflowMinutes", overflowMinutes)
+        put("reservedMinutes", reservedMinutes); put("batches", batches)
+        put("shieldSpent", shieldSpent); put("shieldEarned", shieldEarned)
+        put("streakAfter", streakAfter); put("clean", clean)
+        put("placementsJson", placementsJson); put("notes", notes)
+        put("createdAt", createdAt); put("updatedAt", updatedAt)
+    }
+
+    private fun JSONObject.toWeeklyReview() = WeeklyReviewEntity(
+        id = optLong("id"), projectId = optLong("projectId"),
+        sourceWeekStartDate = optString("sourceWeekStartDate"),
+        targetWeekStartDate = optString("targetWeekStartDate"),
+        status = optString("status", "SETTLED"),
+        plannedMinutes = optInt("plannedMinutes"), completedMinutes = optInt("completedMinutes"),
+        carriedMinutes = optInt("carriedMinutes"), placedMinutes = optInt("placedMinutes"),
+        overflowMinutes = optInt("overflowMinutes"), reservedMinutes = optInt("reservedMinutes"),
+        batches = optInt("batches"), shieldSpent = optBoolean("shieldSpent"),
+        shieldEarned = optBoolean("shieldEarned"), streakAfter = optInt("streakAfter"),
+        clean = optBoolean("clean"), placementsJson = optString("placementsJson", "[]"),
+        notes = optString("notes"), createdAt = optLong("createdAt"), updatedAt = optLong("updatedAt"),
+    )
+
+    private fun RecoveryShieldEventEntity.toJson() = JSONObject().apply {
+        put("id", id); put("projectId", projectId); put("type", type)
+        put("reason", reason); put("weekStartDate", weekStartDate); put("createdAt", createdAt)
+    }
+
+    private fun JSONObject.toRecoveryShield() = RecoveryShieldEventEntity(
+        id = optLong("id"), projectId = optLong("projectId"), type = optString("type"),
+        reason = optString("reason"), weekStartDate = optString("weekStartDate"),
+        createdAt = optLong("createdAt"),
     )
 
     private fun StudySessionEntity.toJson() = JSONObject().apply {
@@ -739,6 +837,7 @@ object BackupManager {
         put("reminderMinute", reminderMinute); put("countdownReminders", countdownReminders)
         put("revisionReminders", revisionReminders); put("mockReminders", mockReminders)
         put("maxDailyMinutes", maxDailyMinutes)
+        put("dailyTopicFocusLimit", dailyTopicFocusLimit); put("minStudyBlockMinutes", minStudyBlockMinutes)
     }
 
     private fun JSONObject.toSettings() = AppSettingsEntity(
@@ -760,6 +859,7 @@ object BackupManager {
         countdownReminders = optBoolean("countdownReminders", true),
         revisionReminders = optBoolean("revisionReminders", true),
         mockReminders = optBoolean("mockReminders", true), maxDailyMinutes = optInt("maxDailyMinutes", 600),
+        dailyTopicFocusLimit = optInt("dailyTopicFocusLimit", 3), minStudyBlockMinutes = optInt("minStudyBlockMinutes", 45),
     )
 
     private fun NotificationRecordEntity.toJson() = JSONObject().apply {
@@ -787,4 +887,34 @@ object BackupManager {
 
     private fun JSONObject.nullableString(key: String): String? =
         if (has(key) && !isNull(key)) optString(key) else null
+
+    // ------------------------------------------------------------------ test seams
+    // Internal, side-effect free codecs so backup round-trips can be unit-tested
+    // without opening Room or the Android framework.
+    internal fun encodePhase(phase: ExamPhaseEntity): JSONObject = phase.toJson()
+    internal fun decodePhase(json: JSONObject): ExamPhaseEntity = json.toPhase()
+    internal fun encodeVideo(video: VideoItemEntity): JSONObject = video.toJson()
+    internal fun decodeVideo(json: JSONObject): VideoItemEntity = json.toVideo()
+    internal fun encodeProject(project: ProjectEntity): JSONObject = project.toJson()
+    internal fun decodeProject(json: JSONObject): ProjectEntity = json.toProject()
+    internal fun encodeResource(resource: StudyResourceEntity): JSONObject = resource.toJson()
+    internal fun decodeResource(json: JSONObject): StudyResourceEntity = json.toResource()
+    internal fun encodeSubject(subject: SubjectEntity): JSONObject = subject.toJson()
+    internal fun decodeSubject(json: JSONObject): SubjectEntity = json.toSubject()
+    internal fun encodeTopic(topic: TopicEntity): JSONObject = topic.toJson()
+    internal fun decodeTopic(json: JSONObject): TopicEntity = json.toTopic()
+    internal fun encodeSubtopic(subtopic: SubtopicEntity): JSONObject = subtopic.toJson()
+    internal fun decodeSubtopic(json: JSONObject): SubtopicEntity = json.toSubtopic()
+    internal fun encodeImport(importRecord: SyllabusImportEntity): JSONObject = importRecord.toJson()
+    internal fun decodeImport(json: JSONObject): SyllabusImportEntity = json.toSyllabusImport()
+    internal fun encodeSource(source: SyllabusSourceEntity): JSONObject = source.toJson()
+    internal fun decodeSource(json: JSONObject): SyllabusSourceEntity = json.toSyllabusSource()
+    internal fun encodeProfile(profile: AvailabilityProfileEntity): JSONObject = profile.toJson()
+    internal fun decodeProfile(json: JSONObject): AvailabilityProfileEntity = json.toProfile()
+    internal fun encodeBlock(block: DailyPlanBlockEntity): JSONObject = block.toJson()
+    internal fun decodeBlock(json: JSONObject): DailyPlanBlockEntity = json.toBlock()
+    internal fun encodeWeeklyReview(review: WeeklyReviewEntity): JSONObject = review.toJson()
+    internal fun decodeWeeklyReview(json: JSONObject): WeeklyReviewEntity = json.toWeeklyReview()
+    internal fun encodeShieldEvent(event: RecoveryShieldEventEntity): JSONObject = event.toJson()
+    internal fun decodeShieldEvent(json: JSONObject): RecoveryShieldEventEntity = json.toRecoveryShield()
 }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -174,6 +176,8 @@ private fun SettingsContent(
     var tolerance by rememberSaveable { mutableStateOf(formatPct(settings.behindToleranceHours)) }
     var inactivity by rememberSaveable { mutableStateOf(settings.inactivityDays.toString()) }
     var maxDaily by rememberSaveable { mutableStateOf(settings.maxDailyMinutes.toString()) }
+    var focusLimit by rememberSaveable { mutableStateOf(settings.dailyTopicFocusLimit.toString()) }
+    var minBlock by rememberSaveable { mutableStateOf(settings.minStudyBlockMinutes.toString()) }
     var weak by rememberSaveable { mutableStateOf(formatPct(settings.accuracyWeak)) }
     var strong by rememberSaveable { mutableStateOf(formatPct(settings.accuracyStrong)) }
     var minQuestions by rememberSaveable { mutableStateOf(settings.minQuestionsForAccuracy.toString()) }
@@ -281,6 +285,8 @@ private fun SettingsContent(
                 NumberField(label = "Behind tolerance", value = tolerance, onValue = { tolerance = it }, suffix = "h")
                 NumberField(label = "Inactivity warning after", value = inactivity, onValue = { inactivity = it }, suffix = "days", decimal = false)
                 NumberField(label = "Maximum study minutes per day", value = maxDaily, onValue = { maxDaily = it }, suffix = "min", decimal = false)
+                NumberField(label = "Preferred topics per day", value = focusLimit, onValue = { focusLimit = it }, suffix = "topics", decimal = false)
+                NumberField(label = "Minimum meaningful block", value = minBlock, onValue = { minBlock = it }, suffix = "min", decimal = false)
                 SelectField(
                     label = "Week starts on",
                     options = WEEK_DAYS,
@@ -320,6 +326,8 @@ private fun SettingsContent(
                             behindToleranceHours = tolerance.toDoubleOrNull() ?: -1.0,
                             inactivityDays = inactivity.toIntOrNull() ?: 0,
                             maxDailyMinutes = maxDaily.toIntOrNull() ?: 0,
+                            dailyTopicFocusLimit = focusLimit.toIntOrNull() ?: 0,
+                            minStudyBlockMinutes = minBlock.toIntOrNull() ?: 0,
                             accuracyWeak = weak.toDoubleOrNull() ?: -1.0,
                             accuracyStrong = strong.toDoubleOrNull() ?: -1.0,
                             minQuestions = minQuestions.toIntOrNull() ?: 0,
@@ -452,6 +460,13 @@ private fun SettingsContent(
                 )
                 HorizontalDivider(Modifier.padding(vertical = 6.dp))
                 SettingsLink(
+                    icon = Icons.Filled.Shield,
+                    title = "Recovery window",
+                    subtitle = "Weekly gap for unfinished topics and shields",
+                    onClick = onOpenAvailability,
+                )
+                HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                SettingsLink(
                     icon = Icons.Filled.EventAvailable,
                     title = "Open Planner",
                     subtitle = "Generate a plan or adjust future weeks",
@@ -539,7 +554,7 @@ private fun ProjectEditDialog(
         onDismissRequest = onDismiss,
         title = { Text("Project details") },
         text = {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -637,7 +652,7 @@ private fun AddActivityDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add an activity type") },
         text = {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },

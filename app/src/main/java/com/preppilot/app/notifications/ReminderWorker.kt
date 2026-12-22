@@ -76,6 +76,13 @@ class ReminderWorker(
                     messages += "${dueRetests.size} error retest(s) due today — ${project.name}"
                 }
             }
+            val recovery = runCatching {
+                app.container.repository.recoveryPreview(project.id, today)
+            }.getOrNull()
+            if (recovery != null && recovery.hasWork) {
+                val topics = recovery.carryItems.map { it.topicId }.distinct().size
+                recoveryReminderMessage(topics, project.name)?.let { messages += it }
+            }
         }
         if (messages.isEmpty()) return Result.success()
 
@@ -116,6 +123,10 @@ class ReminderWorker(
     companion object {
         const val CHANNEL_ID = "preppilot_daily"
         const val NOTIFICATION_ID = 4101
+
+        /** Daily reminder line for pending recovery, or null when there is none. */
+        fun recoveryReminderMessage(pendingTopics: Int, projectName: String): String? =
+            if (pendingTopics > 0) "$pendingTopics topic(s) pending recovery — $projectName" else null
 
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return

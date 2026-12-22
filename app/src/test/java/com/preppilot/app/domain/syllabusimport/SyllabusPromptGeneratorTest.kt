@@ -40,8 +40,10 @@ class SyllabusPromptGeneratorTest {
     @Test
     fun includesJsonSchemaAndSkeleton() {
         val prompt = SyllabusPromptGenerator.build(request())
-        assertTrue(prompt.contains("schemaVersion 1"))
-        assertTrue(prompt.contains("```json"))
+        assertTrue(prompt.contains("schemaVersion 2"))
+        val skeleton = prompt.substringAfter("G. MINIMAL SKELETON")
+            .substringBefore("Return one JSON object inside")
+        assertTrue(!skeleton.contains("```"))
         assertTrue(prompt.contains("\"documentType\": \"preppilot-syllabus-import\""))
         assertTrue(prompt.contains("\"examName\": \"Sample Exam\""))
     }
@@ -50,13 +52,26 @@ class SyllabusPromptGeneratorTest {
     fun includesNullAndEmptyArrayRules() {
         val prompt = SyllabusPromptGenerator.build(request())
         assertTrue(prompt.contains("null for unknown numerical values"))
-        assertTrue(prompt.contains("Empty arrays for unavailable lists"))
+        assertTrue(prompt.contains("empty arrays for unavailable lists"))
     }
 
     @Test
     fun includesUserProvidedNotificationText() {
         val prompt = SyllabusPromptGenerator.build(request())
         assertTrue(prompt.contains("Sample notification text"))
+    }
+
+    @Test
+    fun escapesJsonSpecialCharactersInSkeletonValues() {
+        val prompt = SyllabusPromptGenerator.build(
+            SyllabusResearchRequest(
+                examName = "Exam \"Alpha\" \\ Beta",
+                conductingBody = "Board\nSecond line",
+                language = "English",
+            ),
+        )
+        assertTrue(prompt.contains("\"examName\": \"Exam \\\"Alpha\\\" \\\\ Beta\""))
+        assertTrue(prompt.contains("\"conductingBody\": \"Board\\nSecond line\""))
     }
 
     @Test

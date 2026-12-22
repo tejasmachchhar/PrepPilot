@@ -1,8 +1,77 @@
 # PrepPilot — AI Syllabus Import Specification
 
-**Status:** Stage A design only. No implementation changes are included in this document.  
-**Version target:** 1.0.0 / schema v1 for the syllabus interchange format.  
+**Status:** Originally a Stage A design for schema v1. The implemented contract is
+now **schema v2 with INITIAL / FULL_UPDATE / MATERIALS_ONLY modes**; the update in
+section 0a supersedes any v1-only statement below.  
+**Version target:** 1.0.0 app / schema v2 for the syllabus interchange format.  
 **Audience:** Developers, reviewers and future implementation work.
+
+---
+
+## 0a. Implementation update — schema v2, incremental and materials-only (December 2026)
+
+This section is the current contract. Where the rest of this document describes
+schema v1 or a single full import, this section wins.
+
+**Schema v2 document**
+
+- `schemaVersion: 2`, `documentType: "preppilot-syllabus-import"`.
+- `exam` keeps identity, sources and research metadata.
+- `stages[].sections[].topics[].subtopics[]` keep the v1 shape and add optional
+  question/marks ranges, weightage basis/confidence, learning objectives, source
+  ids and notes.
+- New top-level `resources[]`: `resourceId`, `title`, `resourceType` (aliases
+  normalized, unknown → `OTHER`), `url`, `author`, optional stage/section/topic/
+  subtopic parent, `contentDurationMinutes`, `pageCount`/`pageStart`/`pageEnd`,
+  `totalUnits`, `estimatedStudyMinutes`, `sourceIds`, `provenance`, `confidence`,
+  `notes`, `metadataJson` and `playlistItems[]`
+  (`itemId`, `title`, `url`, `durationMinutes`, `topicId`).
+- `warnings[]`, `discrepancies[]`, `unresolvedReferences[]` report uncertain data.
+- v1 documents are still accepted and upgraded in memory; lenient mode repairs
+  missing ids/enums and drops dangling references with warnings.
+
+**Modes**
+
+- `INITIAL` — first import into a project; creates the outline.
+- `FULL_UPDATE` — merges into the existing outline. Nothing is deleted. Only
+  `IMPORTED` records missing from the response can be deactivated, and only when
+  the user explicitly enables `archiveMissing` and the response has stages.
+- `MATERIALS_ONLY` — `stages: []` is expected. Materials are merged into the
+  stored outline through known reference keys. The syllabus is never archived or
+  restructured; AI-invented topics are ignored unless the user turns on
+  "add these new topics". Plan regeneration defaults off.
+
+**Matching, conflicts and review**
+
+- Match by key + normalized name within the parent; a key with a different name is
+  ambiguous, never auto-merged. Unique manual records can be adopted by name.
+- `FieldMergePolicy` precedence: explicit review decision > blank incoming never
+  wipes > user-edited field kept > `MANUAL` fills blanks only > `IMPORTED`
+  accepts incoming.
+- The review screen edits a copy of the parsed document; every edit is written
+  back to the session (`documentJson`, debounced), and "Reset to imported"
+  restores a record or a section. Deletions and reorders stay in the draft until
+  commit.
+- A deliberate rename in review is treated as an edit of the matched record, not
+  a key collision (`ImportDraftDiff`).
+- Nothing is deleted. Sessions, mastery, resource progress, error logs, plan
+  blocks and history are never created, modified or reset by an import; new
+  materials start at `currentUnit = 0`, `isCompleted = false`,
+  `watchedMinutes = 0`, and no topic is marked complete/mastered.
+
+**Offline and inputs**
+
+- The app has no `INTERNET` permission. The user copies a prompt, runs it in any
+  external assistant, and pastes the answer. The response is bounded (2 MB,
+  5,000 topics, 20,000 materials) and parsed off the main thread.
+- The form collects authority, post, exam year, stage, date, language,
+  notification link/text, up to 50 study-material links/references, and up to
+  20,000 characters of instructions.
+- Uncovered form links are shown in review with a one-tap "Add as material"
+  action (`provenance = user_provided`, type inferred from URL/label).
+
+The remaining sections document the original v1 design and the reasoning behind
+the workflow; read them with this update in mind.
 
 ---
 

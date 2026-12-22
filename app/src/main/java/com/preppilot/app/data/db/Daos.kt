@@ -424,6 +424,34 @@ interface PlanDao {
 
     @Query("UPDATE daily_plan_blocks SET status = :status WHERE id = :id")
     suspend fun setBlockStatus(id: Long, status: String)
+
+    // ------------------------------------------------------- weekly recovery
+    @Query("SELECT * FROM weekly_reviews WHERE projectId = :projectId ORDER BY targetWeekStartDate DESC")
+    fun observeReviews(projectId: Long): Flow<List<WeeklyReviewEntity>>
+
+    @Query("SELECT * FROM weekly_reviews WHERE projectId = :projectId ORDER BY targetWeekStartDate DESC")
+    suspend fun getReviews(projectId: Long): List<WeeklyReviewEntity>
+
+    @Query("SELECT * FROM weekly_reviews WHERE projectId = :projectId AND targetWeekStartDate = :target LIMIT 1")
+    suspend fun getReviewForTarget(projectId: Long, target: String): WeeklyReviewEntity?
+
+    @Insert
+    suspend fun insertReview(review: WeeklyReviewEntity): Long
+
+    @Update
+    suspend fun updateReview(review: WeeklyReviewEntity)
+
+    @Query("SELECT * FROM recovery_shield_events WHERE projectId = :projectId ORDER BY createdAt ASC")
+    fun observeShieldEvents(projectId: Long): Flow<List<RecoveryShieldEventEntity>>
+
+    @Query("SELECT * FROM recovery_shield_events WHERE projectId = :projectId ORDER BY createdAt ASC")
+    suspend fun getShieldEvents(projectId: Long): List<RecoveryShieldEventEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertShieldEvent(event: RecoveryShieldEventEntity): Long
+
+    @Query("SELECT COUNT(*) FROM daily_plan_blocks WHERE projectId = :projectId AND status = 'PENDING' AND date < :today AND isLocked = 0")
+    suspend fun countPastPending(projectId: Long, today: String): Int
 }
 
 @Dao
@@ -606,6 +634,14 @@ interface SyllabusSourceDao {
     @Insert
     suspend fun insertSource(source: SyllabusSourceEntity): Long
 
+    /**
+     * Repeat imports rebuild the row with the existing primary key, so a changed
+     * source must be updated in place. A second [insertSource] would abort the
+     * whole import transaction with a primary-key constraint failure.
+     */
+    @Update
+    suspend fun updateSource(source: SyllabusSourceEntity)
+
     @Insert
     suspend fun insertSources(sources: List<SyllabusSourceEntity>): List<Long>
 
@@ -621,6 +657,52 @@ interface SyllabusImportDao {
     @Insert
     suspend fun insertImport(importRecord: SyllabusImportEntity): Long
 
+    @Query("UPDATE syllabus_imports SET sessionId = :sessionId WHERE id = :id")
+    suspend fun attachSession(id: Long, sessionId: Long)
+
     @Query("DELETE FROM syllabus_imports WHERE projectId = :projectId")
     suspend fun deleteImports(projectId: Long)
+}
+
+@Dao
+interface ImportSessionDao {
+
+    @Query("SELECT * FROM import_sessions WHERE id = :id")
+    fun observeSession(id: Long): Flow<ImportSessionEntity?>
+
+    @Query("SELECT * FROM import_sessions WHERE id = :id")
+    suspend fun getSession(id: Long): ImportSessionEntity?
+
+    @Query(
+        "SELECT * FROM import_sessions WHERE projectId = :projectId AND mode = :mode " +
+            "AND status = 'DRAFT' ORDER BY updatedAt DESC LIMIT 1",
+    )
+    suspend fun getOpenSession(projectId: Long, mode: String): ImportSessionEntity?
+
+    @Query("SELECT * FROM import_sessions WHERE projectId = :projectId ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun getLatestSession(projectId: Long): ImportSessionEntity?
+
+    @Query("SELECT * FROM import_sessions WHERE projectId = :projectId ORDER BY updatedAt DESC")
+    suspend fun getSessions(projectId: Long): List<ImportSessionEntity>
+
+    @Insert
+    suspend fun insert(session: ImportSessionEntity): Long
+
+    @Update
+    suspend fun update(session: ImportSessionEntity)
+
+    @Query(
+        "UPDATE import_sessions SET status = 'COMMITTED', step = 'DONE', committedAt = :now, " +
+            "updatedAt = :now WHERE id = :id",
+    )
+    suspend fun complete(id: Long, now: Long)
+
+    @Query("UPDATE import_sessions SET status = 'DISCARDED', updatedAt = :now WHERE id = :id")
+    suspend fun discard(id: Long, now: Long)
+
+    @Query("DELETE FROM import_sessions WHERE status = 'DRAFT' AND updatedAt < :cutoff")
+    suspend fun deleteOldDrafts(cutoff: Long): Int
+
+    @Query("DELETE FROM import_sessions WHERE id = :id")
+    suspend fun deleteById(id: Long)
 }
