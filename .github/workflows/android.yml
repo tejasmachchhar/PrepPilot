@@ -189,10 +189,7 @@ jobs:
             adb shell pidof com.preppilot.app
             adb logcat -d -s AndroidRuntime:E '*:F' > logcat.txt || true
             cat logcat.txt
-            if grep -q "FATAL EXCEPTION" logcat.txt; then
-              echo "Release build crashed on launch" >&2
-              exit 1
-            fi
+            if grep -q "FATAL EXCEPTION" logcat.txt; then echo "Release build crashed on launch" >&2; exit 1; fi
             adb exec-out screencap -p > release-smoke.png
 
       - name: Upload release artifacts
