@@ -827,3 +827,18 @@ the IME open.
   app package after tests. The debug APK was reinstalled with `install -r` and
   launched; because the prior project was disposable `QAExam` and the original
   app state was empty (0 projects), the device is clean at Welcome onboarding.
+
+## 9k. 1.0.0 production release pass (23 December 2026)
+
+Scope: release engineering on top of `76756ac`; no changes to app behaviour.
+
+| Item | Result |
+| --- | --- |
+| Production signing | `app/build.gradle.kts` reads root `keystore.properties` (gitignored); release `signingConfig` only created when present. Keystore kept outside repo at `/root/.preppilot-release/preppilot-release.jks` (alias `preppilot`, PKCS12 RSA 2048, valid to 2054-05-10). GitHub secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` set. Certificate SHA-256 `23:1D:5B:5C:D5:D8:D3:C3:32:D0:8A:DC:FA:A5:65:3F:FE:E1:31:89:B6:37:3F:0B:CA:A0:1D:5A:9C:08:80:0F`. |
+| R8 | `ReminderWorker` constructor keep rule added to `app/proguard-rules.pro`. |
+| Compose UI smoke tests | Added `WelcomeScreenTest` (2 tests) and `AppNavigationSmokeTest` (1 test, real `MainActivity`/DB with disposable project and cleanup). Debug-only `kotlinx-coroutines-test` and `META-INF/services/kotlinx.coroutines.CoroutineExceptionHandler` resource fix the instrumentation ServiceLoader failure; release variant stays clean. |
+| CI | Added `.github/workflows/android.yml`: push/PR runs JVM tests, `lintDebug`, `lintRelease`, debug/androidTest builds, API 34 emulator `connectedDebugAndroidTest`; `v*` tag builds signed release from secrets, verifies v2 signature/zipalign/SHA-256, installs and launch-smokes the signed APK on an API 34 emulator, uploads artifacts and publishes a GitHub Release. |
+| Distribution | Removed stale debug-signed `dist/PrepPilot-1.0.0-debug.apk` and `dist/PrepPilot-1.0.0-release.apk`; release assets live on GitHub Releases. |
+| Verification | 297 JVM tests (36 classes) pass; 49 instrumentation tests (10 classes) pass on POCO F5 including the 3 new Compose tests; `assembleDebug`/`assembleDebugAndroidTest` pass; `lintDebug` 0 errors/10 warnings; `lintRelease` 0 errors/24 warnings; `assembleRelease` (R8 + resource shrinking + `lintVitalRelease`) pass; `apksigner verify` valid v2 signature with production cert; release APK SHA-256 `b4298f1df39d09c17434a2f439230d1597bb1f75574c0018c91cec720ed1c47f`. |
+| Device caveat | Production-signed APK was not installed over the debug-signed app on the phone because uninstalling would delete existing user data; CI emulator launch smoke plus `docs/RELEASE_CHECKLIST.md` cover release install/upgrade verification. |
+| Docs | Added `CHANGELOG.md`, `docs/RELEASE_CHECKLIST.md`, `docs/RELEASE_1.0.0_VALIDATION.md`; updated `README.md` (features, build/signing, test counts, schema v7/31 entities, backup v3, limitations, verification summary). |

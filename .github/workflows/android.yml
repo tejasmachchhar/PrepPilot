@@ -1,0 +1,185 @@
+name: Android CI & Release
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Unit tests, lint & debug build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Unit tests, lint (debug + release) and debug APKs
+        run: |
+          ./gradlew --no-daemon \
+            :app:testDebugUnitTest \
+            :app:lintDebug \
+            :app:lintRelease \
+            :app:assembleDebug \
+            :app:assembleDebugAndroidTest
+
+      - name: Upload unit test & lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-and-lint-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-release.html
+          if-no-files-found: ignore
+
+  instrumented:
+    name: On-device tests (emulator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Run connected debug tests on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: ./gradlew --no-daemon :app:connectedDebugAndroidTest
+
+  release:
+    name: Signed release APK (tag)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, instrumented]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode release keystore and write keystore.properties
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Release signing secrets are missing on this repository." >&2
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          {
+            printf 'storeFile=%s\n' "$RUNNER_TEMP/release.keystore"
+            printf 'storePassword=%s\n' "$KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+          } > keystore.properties
+          chmod 600 "$RUNNER_TEMP/release.keystore" keystore.properties
+
+      - name: Build signed release APK
+        run: ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Verify signature, zipalign and checksum
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -f "$APK"
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "Using build-tools: $BUILD_TOOLS"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$BUILD_TOOLS/zipalign" -c -v 4 "$APK" > /dev/null
+          cp "$APK" "PrepPilot-${{ github.ref_name }}-signed.apk"
+          sha256sum "PrepPilot-${{ github.ref_name }}-signed.apk" > "PrepPilot-${{ github.ref_name }}-signed.apk.sha256"
+          cat "PrepPilot-${{ github.ref_name }}-signed.apk.sha256"
+
+      - name: Release APK launch smoke on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            set -e
+            adb install -r "PrepPilot-${{ github.ref_name }}-signed.apk"
+            adb logcat -c
+            adb shell am start -W -n com.preppilot.app/.MainActivity
+            sleep 5
+            adb shell pidof com.preppilot.app
+            adb logcat -d -s AndroidRuntime:E '*:F' > logcat.txt || true
+            cat logcat.txt
+            if grep -q "FATAL EXCEPTION" logcat.txt; then
+              echo "Release build crashed on launch" >&2
+              exit 1
+            fi
+            adb exec-out screencap -p > release-smoke.png
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-apk
+          path: |
+            PrepPilot-${{ github.ref_name }}-signed.apk
+            PrepPilot-${{ github.ref_name }}-signed.apk.sha256
+            release-smoke.png
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: PrepPilot ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            Signed release APK for PrepPilot ${{ github.ref_name }}.
+
+            ## Install
+            1. Download `PrepPilot-${{ github.ref_name }}-signed.apk`.
+            2. Verify the SHA-256 checksum in `PrepPilot-${{ github.ref_name }}-signed.apk.sha256`.
+            3. Install on an Android 8.0+ (API 26+) device.
+            4. Optional: confirm the APK signer certificate SHA-256 is
+               `23:1D:5B:5C:D5:D8:D3:C3:32:D0:8A:DC:FA:A5:65:3F:FE:E1:31:89:B6:37:3F:0B:CA:A0:1D:5A:9C:08:80:0F`
+               with `apksigner verify --print-certs`.
+
+            ## Upgrade from an existing debug / debug-signed build
+            This release is signed with the production release key. It cannot be installed over a
+            debug-signed build. Export your JSON backup and any CSV exports first, uninstall the old
+            build, then install this APK and restore the JSON backup.
+
+            See `docs/RELEASE_CHECKLIST.md` in the repository for verification steps and keystore handling.
+          files: |
+            PrepPilot-${{ github.ref_name }}-signed.apk
+            PrepPilot-${{ github.ref_name }}-signed.apk.sha256
+            release-smoke.png

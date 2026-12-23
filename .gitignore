@@ -13,6 +13,7 @@ local.properties
 # Keystores and signing material
 *.jks
 *.keystore
+keystore.properties
 
 # Generated signing artefacts
 dist/*.idsig

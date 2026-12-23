@@ -17,15 +17,15 @@ Coroutines/Flow, Navigation Compose, DataStore and WorkManager. It targets Andro
 | --- | --- |
 | Projects | Multiple preparation projects, one selected at a time, project switcher, all-projects dashboard, archive flags, guided setup that can be resumed |
 | Exams | Multiple exam stages with date, preparation deadline, questions, duration, maximum marks and marking scheme |
-| Syllabus | Subjects, topics, subtopics, priorities, estimated hours, target completion dates, archives and soft deletion |
+| Syllabus | Subjects, topics, subtopics, priorities, estimated hours, target completion dates, archives and soft deletion; AI-assisted import v2 (initial, full update, materials-only) with validation, duplicate matching, preview/edit and pinned review actions |
 | Mastery | Configurable mastery templates and ordered cycles, per-topic progress, required/optional steps, default template setting |
 | Resources | Videos, playlists, books, PDFs and notes; attach PDFs with Android's document picker; built-in offline PDF reader; independent content position and completion |
 | Availability | Basic weekly target or advanced day-by-day hours, work shifts, date overrides, sleep/commute/chores deductions, bonus-time control |
-| Planning | Feasibility report, weekly allocations, daily learning/practice/revision blocks, editable/movable/lockable/skippable/deletable blocks, regeneration of future work only |
+| Planning | Feasibility report, weekly allocations, daily learning/practice/revision blocks, editable/movable/lockable/skippable/deletable blocks, regeneration of future work only; weekly recovery review with rescheduling and clean-week settlement |
 | Study log | Persistent focus timer that survives process death, quick manual log, session history, question totals, block completion, deduplication by client id |
 | Insights | Mock tests with overall and per-section scores, score and accuracy trends, error log with causes, statuses, retests and repeated-error topics |
 | Settings | Light/dark/system theme, planning ratios, utilisation, buffer, tolerances, week start, mastery default, notification time and options, configurable activity types |
-| Safety | Versioned full JSON backup/restore, sessions CSV, syllabus CSV, read-only integrity audit, duplicate-submission protection |
+| Safety | Versioned full JSON backup/restore, sessions CSV, syllabus CSV, read-only integrity audit, duplicate-submission protection, streak shields |
 | Reminders | Local-only daily WorkManager notification (exam countdown, today's plan, due retests) with Android 13+ permission handling |
 
 Historical sessions are never recalculated. A new plan, changed availability or
@@ -60,16 +60,23 @@ Install it with:
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Pre-built artefacts are also in `dist/`:
+### Release APK
 
-```text
-dist/PrepPilot-1.0.0-debug.apk      installable debug build
-dist/PrepPilot-1.0.0-release.apk    R8-minified release build, signed with the Android debug key
-```
+Signed release builds are published through
+[GitHub Releases](https://github.com/tejasmachchhar/PrepPilot/releases). Download
+`PrepPilot-v1.0.0-signed.apk` and verify the matching `.sha256` file. The APK is
+signed with the PrepPilot production release key (certificate SHA-256
+`23:1D:5B:5C:D5:D8:D3:C3:32:D0:8A:DC:FA:A5:65:3F:FE:E1:31:89:B6:37:3F:0B:CA:A0:1D:5A:9C:08:80:0F`).
 
-The release APK is signed with the standard Android debug certificate only so it
-can be installed for review. It is not a Play Store signing key. Replace the
-signing configuration before publishing.
+Release builds are produced by GitHub Actions on a `v*` tag using repository
+secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`).
+No keystore or signing password is committed to the repository.
+
+> **Upgrading from a debug-signed build:** a production-signed release cannot be
+> installed over a debug-signed APK. Export a JSON backup and any CSV files,
+> uninstall the debug build, install the release APK, then restore the backup.
+> Android document URIs for PDFs may need to be re-attached. See
+> `docs/RELEASE_CHECKLIST.md` for the step-by-step procedure.
 
 ### Run the tests
 
@@ -77,9 +84,18 @@ signing configuration before publishing.
 ./gradlew :app:testDebugUnitTest
 ```
 
-33 unit tests cover the date helpers, capacity engine, planning engine, progress
-and status engine, mock analytics and error analytics. See
-`docs/DEVELOPMENT_REPORT.md` for the verification log.
+297 JVM unit tests cover the date helpers, capacity and planning engines, progress
+and status rules, mock analytics, syllabus import parsing/matching/preview, weekly
+recovery and settlement, backup/restore and settings defaults.
+
+Compose UI smoke and on-device tests live in `app/src/androidTest/` (49 tests
+across 10 instrumentation classes). Run them on a connected device or emulator:
+
+```bash
+./gradlew :app:connectedDebugAndroidTest
+```
+
+See `docs/RELEASE_1.0.0_VALIDATION.md` for the executed verification log.
 
 ### Release build
 
@@ -87,8 +103,18 @@ and status engine, mock analytics and error analytics. See
 ./gradlew :app:assembleRelease
 ```
 
-R8 shrinking and resource shrinking are enabled. The release build includes
-`lintVitalRelease`, which passed for 1.0.0.
+R8 shrinking and resource shrinking are enabled. To sign locally, create a
+gitignored `keystore.properties` in the repository root:
+
+```properties
+storeFile=/absolute/path/to/preppilot-release.jks
+storePassword=...
+keyAlias=preppilot
+keyPassword=...
+```
+
+Without that file, `assembleRelease` produces an unsigned APK. Local builds use
+`lintVitalRelease`; CI additionally runs `lintDebug` and `lintRelease`.
 
 ---
 
@@ -165,15 +191,16 @@ after the configured number of days without study.
 
 ## 6. Storage and backup
 
-- Room database, schema version 5, 28 entities, exported schemas 1–5 in
+- Room database, schema version 7, 31 entities, exported schemas 1–7 in
   `app/schemas/`.
 - Dates are ISO `yyyy-MM-dd` strings; enums are stable string constants.
 - Settings and selected project persist in DataStore. The focus timer uses a
   separate DataStore and derives elapsed time from the wall clock plus paused
   time, so it survives process death.
-- Backup format v1 is a readable JSON document containing every table. Restore
-  validates the format/version and applies the whole file in one transaction.
-  Dangling rows are dropped with warnings rather than silently corrupting data.
+- Backup format v3 is a readable JSON document containing every table (v1 and v2
+  backups are still restorable). Restore validates the format/version and applies
+  the whole file in one transaction. Dangling rows are dropped with warnings
+  rather than silently corrupting data.
 - JSON backups do **not** embed PDF files. They store Android URIs and progress;
   a URI may not reopen on another device.
 - Sessions and syllabus can be exported as CSV snapshots. CSV files are not
@@ -199,6 +226,8 @@ app/src/main/java/com/preppilot/app/
 │   ├── PlanningEngine.kt
 │   ├── ProgressEngine.kt
 │   ├── MockEngine.kt
+│   ├── RecoveryEngine.kt / RecoverySettlement.kt / ShieldEngine.kt
+│   ├── syllabusimport/        Import parsing, matching and preview engines
 │   ├── Integrity.kt
 │   └── Models.kt / Snapshot.kt
 ├── notifications/               WorkManager daily reminder
@@ -262,25 +291,32 @@ altering historical session labels.
   per-section editor.
 - There is no cloud provider. The sync metadata table is a deliberate placeholder;
   all real backup/restore is local JSON.
-- Automated tests are JVM unit tests. No emulator/device instrumentation or
-  screenshot tests were run in this environment.
+- Automated coverage is 297 JVM unit tests plus 49 on-device/instrumentation
+  tests (including 3 Compose UI smoke tests). Live TalkBack traversal, release
+  frame-rate benchmarking and real-device notification delivery timing remain
+  manual checks; see `docs/RELEASE_CHECKLIST.md`.
 - PDFs remain subject to Android URI permissions and are not portable inside a
   JSON backup.
-- The release APK in `dist/` is debug-signed for installation/review only.
+- Weekly recovery supports explicit clean-week settlement and shield/streak
+  awards; a 24-hour Undo is deferred (documented in
+  `docs/IMPLEMENTATION_STATUS.md` §9j).
 
 ---
 
 ## 10. Verification summary
 
-Verified in this environment:
+Verified against the 1.0.0 release candidate:
 
 ```text
-./gradlew :app:assembleDebug        BUILD SUCCESSFUL
-./gradlew :app:testDebugUnitTest    BUILD SUCCESSFUL — 35 tests, 0 failures
-./gradlew :app:assembleRelease      BUILD SUCCESSFUL (R8 + lintVitalRelease)
-apksigner verify dist/PrepPilot-1.0.0-release.apk   valid signature
+./gradlew :app:testDebugUnitTest    BUILD SUCCESSFUL — 297 tests, 0 failures
+./gradlew :app:assembleDebug        BUILD SUCCESSFUL (Compose UI smoke tests included)
+./gradlew :app:assembleDebugAndroidTest  BUILD SUCCESSFUL
+./gradlew :app:lintRelease          BUILD SUCCESSFUL — 0 errors, 24 warnings
+./gradlew :app:assembleRelease      BUILD SUCCESSFUL (R8 + resource shrink + lintVitalRelease)
+adb shell am instrument ...         OK (49 tests)
+apksigner verify --print-certs      Valid v2 signature, CN=PrepPilot release certificate
 ```
 
-Not verified: installation on a physical phone or emulator, UI interaction
-recordings, PDF rendering on a device, notification delivery timing. Those need
-a device run.
+The release APK is built and signed in GitHub Actions on tag `v1.0.0`. See
+`docs/RELEASE_1.0.0_VALIDATION.md` for the full evidence and
+`docs/RELEASE_CHECKLIST.md` for manual verification steps on a physical device.
