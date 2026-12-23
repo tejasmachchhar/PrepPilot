@@ -25,6 +25,14 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Increase Kotlin/Gradle heap for CI
+        run: |
+          {
+            printf 'org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8\n'
+            printf 'kotlin.daemon.jvmargs=-Xmx2g\n'
+            printf 'org.gradle.workers.max=4\n'
+          } >> gradle.properties
+
       - name: Unit tests, lint (debug + release) and debug APKs
         run: |
           ./gradlew --no-daemon \
@@ -59,6 +67,26 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Increase Kotlin/Gradle heap for CI
+        run: |
+          {
+            printf 'org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8\n'
+            printf 'kotlin.daemon.jvmargs=-Xmx2g\n'
+            printf 'org.gradle.workers.max=4\n'
+          } >> gradle.properties
+
+      - name: Enable KVM group permissions
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "No /dev/kvm on this runner; emulator hardware acceleration is unavailable." >&2
+            exit 1
+          fi
+          ls -l /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
       - name: Run connected debug tests on emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -87,6 +115,14 @@ jobs:
           java-version: '17'
 
       - uses: gradle/actions/setup-gradle@v4
+
+      - name: Increase Kotlin/Gradle heap for CI
+        run: |
+          {
+            printf 'org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8\n'
+            printf 'kotlin.daemon.jvmargs=-Xmx2g\n'
+            printf 'org.gradle.workers.max=4\n'
+          } >> gradle.properties
 
       - name: Decode release keystore and write keystore.properties
         env:
@@ -122,6 +158,18 @@ jobs:
           cp "$APK" "PrepPilot-${{ github.ref_name }}-signed.apk"
           sha256sum "PrepPilot-${{ github.ref_name }}-signed.apk" > "PrepPilot-${{ github.ref_name }}-signed.apk.sha256"
           cat "PrepPilot-${{ github.ref_name }}-signed.apk.sha256"
+
+      - name: Enable KVM group permissions
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "No /dev/kvm on this runner; emulator hardware acceleration is unavailable." >&2
+            exit 1
+          fi
+          ls -l /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
 
       - name: Release APK launch smoke on emulator
         uses: reactivecircus/android-emulator-runner@v2
