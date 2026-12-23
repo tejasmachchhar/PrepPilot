@@ -32,14 +32,18 @@ All locally executable release checks pass:
 - GitHub Actions workflow added for unit tests, lint, emulator instrumentation,
   signed tag release, signature/checksum verification, release-emulator launch
   smoke and GitHub Release publication.
+- Tag run **`v1.0.0`** ([run 51269363407](https://github.com/tejasmachchhar/PrepPilot/actions/runs/51269363407))
+  passed all three jobs (build, emulator instrumentation, signed release) and
+  published
+  [PrepPilot v1.0.0](https://github.com/tejasmachchhar/PrepPilot/releases/tag/v1.0.0).
 
 The production-signed APK was **not installed locally over the debug-signed app**
 because that would require uninstalling the app and deleting existing device data
 (the device holds a user project, `GSSSB Technical Assistant`). Per project
 guardrails, uninstall/clear-data requires explicit user confirmation. The release
-pipeline's API 34 emulator launch smoke covers fresh install and launch of the
-signed APK automatically on the `v1.0.0` tag; the physical-device checklist is in
-`docs/RELEASE_CHECKLIST.md`.
+pipeline's API 34 emulator launch smoke installed and launched the signed APK,
+kept a live PID and found no fatal `AndroidRuntime` entries; the physical-device
+checklist remains in `docs/RELEASE_CHECKLIST.md`.
 
 ---
 
@@ -122,8 +126,35 @@ runner. `apksigner` (JVM-based) executed successfully locally.
   uploads artifacts and creates the GitHub Release with install/upgrade notes and
   the certificate fingerprint.
 
-The workflow results for tag `v1.0.0` are tracked on the repository Actions tab
-and GitHub Release page.
+### Executed `v1.0.0` tag pipeline (23 December 2026)
+
+Run: <https://github.com/tejasmachchhar/PrepPilot/actions/runs/51269363407>
+(commit `eff21a4`)
+
+| Job | Result |
+| --- | --- |
+| Unit tests, lint & debug build | Success — JVM tests, `lintDebug`, `lintRelease`, debug APK, androidTest APK |
+| On-device tests (emulator) | Success — API 34 emulator `connectedDebugAndroidTest` |
+| Signed release APK (tag) | Success — secrets decode, signed R8 release, `apksigner` + `zipalign` + SHA-256 checks, API 34 emulator install/launch smoke, artifact upload and GitHub Release publication |
+
+Published GitHub Release: <https://github.com/tejasmachchhar/PrepPilot/releases/tag/v1.0.0>
+
+| Asset | Size | Notes |
+| --- | ---: | --- |
+| `PrepPilot-v1.0.0-signed.apk` | 2,360,422 bytes | Downloaded from the Release, `sha256sum -c` **OK**, `apksigner verify` valid v2 signature with production certificate SHA-256 `23:1D:...:80:0F` |
+| `PrepPilot-v1.0.0-signed.apk.sha256` | 94 bytes | SHA-256 `9627acb8325c43952362dd5dd5c9fe00751f798442a073f1627a172fd528dbd3` |
+| `release-smoke.png` | 301,541 bytes | Emulator launch screenshot from the release job |
+
+CI hardening discovered and fixed during the first tag attempt:
+
+- The phone-tuned 1 GB Kotlin daemon heap caused a clean CI compile OOM; CI now
+  appends `org.gradle.jvmargs=-Xmx2g` and `kotlin.daemon.jvmargs=-Xmx2g` to
+  `gradle.properties` in each job.
+- GitHub-hosted Ubuntu runners need KVM permissions enabled before
+  `reactivecircus/android-emulator-runner`; both emulator jobs now apply a udev
+  rule for `/dev/kvm` first.
+- `android-emulator-runner`'s script parser executes script lines separately, so
+  the release smoke `if grep ... fi` check is kept on one line.
 
 ---
 

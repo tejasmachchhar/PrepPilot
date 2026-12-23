@@ -83,10 +83,16 @@ The `release` job:
 After the run, download the release asset and re-check:
 
 ```bash
-gh release download v1.0.0 --pattern 'PrepPilot-v1.0.0-signed.apk*'
+gh release download -R tejasmachchhar/PrepPilot v1.0.0 --pattern 'PrepPilot-v1.0.0-signed.apk*'
 sha256sum -c PrepPilot-v1.0.0-signed.apk.sha256
 apksigner verify --print-certs PrepPilot-v1.0.0-signed.apk
 ```
+
+For 1.0.0 (tag run
+[51269363407](https://github.com/tejasmachchhar/PrepPilot/actions/runs/51269363407)),
+the published asset SHA-256 was
+`9627acb8325c43952362dd5dd5c9fe00751f798442a073f1627a172fd528dbd3` and the
+downloaded APK verified against the production certificate.
 
 ## 3. Upgrade from a debug-signed build (destructive — user opt-in)
 
