@@ -836,3 +836,110 @@ data class ImportSessionEntity(
     val committedAt: Long? = null,
 )
 
+
+/**
+ * One committed Guided AI Plan attached to its project. The canonical document
+ * JSON and fingerprint are immutable; edits happen in the review draft before
+ * the first commit. Deleting the project cascades to this row.
+ */
+@Entity(
+    tableName = "guided_plans",
+    foreignKeys = [ForeignKey(
+        entity = ProjectEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["projectId"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+    indices = [Index("projectId"), Index(value = ["fingerprint"], unique = true)],
+)
+data class GuidedPlanEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val projectId: Long,
+    val schemaVersion: Int = 1,
+    /** Stable SHA-256 fingerprint of the canonical document. */
+    val fingerprint: String,
+    /** Canonical JSON produced by GuidedPlanDocumentCodec. */
+    val documentJson: String,
+    /** JSON array of user-facing warnings stored with the plan. */
+    val warningsJson: String = "[]",
+    /** APPENDIX / JSON_FENCE / MARKDOWN_TABLE */
+    val sourceFormat: String? = null,
+    val promptTemplateId: String? = null,
+    val promptTemplateVersion: Int? = null,
+    val sourceReply: String = "",
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+)
+
+/** Per-day explicit ticks and checklist state for a committed guided plan. */
+@Entity(
+    tableName = "guided_day_progress",
+    foreignKeys = [ForeignKey(
+        entity = ProjectEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["projectId"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+    indices = [Index(value = ["projectId", "dayNumber"], unique = true)],
+)
+data class GuidedDayProgressEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val projectId: Long,
+    val dayNumber: Int,
+    val technicalDone: Boolean = false,
+    val technicalDoneOn: String? = null,
+    val partADone: Boolean = false,
+    val partADoneOn: String? = null,
+    val checklistJson: String = "[]",
+    val updatedAt: Long = 0,
+)
+
+/** Explicit DONE / SKIPPED decision for one derived revision task. */
+@Entity(
+    tableName = "guided_revision_completions",
+    foreignKeys = [ForeignKey(
+        entity = ProjectEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["projectId"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+    indices = [Index(value = ["projectId", "sourceDayNumber", "cycleIndex"], unique = true)],
+)
+data class GuidedRevisionCompletionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val projectId: Long,
+    val sourceDayNumber: Int,
+    val cycleIndex: Int,
+    /** DONE or SKIPPED */
+    val status: String,
+    val completedOn: String? = null,
+    val updatedAt: Long = 0,
+)
+
+/** Recorded result for a guided-plan mock (counts or manual marks). */
+@Entity(
+    tableName = "guided_mock_results",
+    foreignKeys = [ForeignKey(
+        entity = ProjectEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["projectId"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+    indices = [Index(value = ["projectId", "mockNumber"], unique = true)],
+)
+data class GuidedMockResultEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val projectId: Long,
+    val mockNumber: Int,
+    /** JSON array of {partId,name,marks,maxMarks?,correct?,incorrect?,unattempted?}. */
+    val scoresJson: String = "[]",
+    val partAMarks: Double? = null,
+    val partBMarks: Double? = null,
+    val totalMarks: Double? = null,
+    val takenOn: String,
+    val notes: String = "",
+    /** Plain id of the linked mock_tests row; no FK so history survives. */
+    val linkedMockId: Long? = null,
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+)

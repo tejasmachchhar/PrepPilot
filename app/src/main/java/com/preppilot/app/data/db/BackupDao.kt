@@ -41,6 +41,10 @@ interface BackupDao {
     @Query("SELECT * FROM sync_metadata") suspend fun syncMetadata(): List<SyncMetadataEntity>
     @Query("SELECT * FROM weekly_reviews") suspend fun weeklyReviews(): List<WeeklyReviewEntity>
     @Query("SELECT * FROM recovery_shield_events") suspend fun recoveryShields(): List<RecoveryShieldEventEntity>
+    @Query("SELECT * FROM guided_plans") suspend fun guidedPlans(): List<GuidedPlanEntity>
+    @Query("SELECT * FROM guided_day_progress") suspend fun guidedDayProgress(): List<GuidedDayProgressEntity>
+    @Query("SELECT * FROM guided_revision_completions") suspend fun guidedRevisionCompletions(): List<GuidedRevisionCompletionEntity>
+    @Query("SELECT * FROM guided_mock_results") suspend fun guidedMockResults(): List<GuidedMockResultEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putProjects(rows: List<ProjectEntity>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putPhases(rows: List<ExamPhaseEntity>)
@@ -72,12 +76,20 @@ interface BackupDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putSyncMetadata(rows: List<SyncMetadataEntity>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putWeeklyReviews(rows: List<WeeklyReviewEntity>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putRecoveryShields(rows: List<RecoveryShieldEventEntity>)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putGuidedPlans(rows: List<GuidedPlanEntity>)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putGuidedDayProgress(rows: List<GuidedDayProgressEntity>)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putGuidedRevisionCompletions(rows: List<GuidedRevisionCompletionEntity>)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putGuidedMockResults(rows: List<GuidedMockResultEntity>)
 
     @Query("DELETE FROM topic_mastery_progress") suspend fun clearMasteryProgress()
     @Query("DELETE FROM mock_section_scores") suspend fun clearSections()
     @Query("DELETE FROM error_log") suspend fun clearErrors()
     @Query("DELETE FROM mock_tests") suspend fun clearMocks()
     @Query("DELETE FROM study_sessions") suspend fun clearSessions()
+    @Query("DELETE FROM guided_plans") suspend fun clearGuidedPlans()
+    @Query("DELETE FROM guided_day_progress") suspend fun clearGuidedDayProgress()
+    @Query("DELETE FROM guided_revision_completions") suspend fun clearGuidedRevisionCompletions()
+    @Query("DELETE FROM guided_mock_results") suspend fun clearGuidedMockResults()
     @Query("DELETE FROM recovery_shield_events") suspend fun clearShieldEvents()
     @Query("DELETE FROM weekly_reviews") suspend fun clearWeeklyReviews()
     @Query("DELETE FROM daily_plan_blocks") suspend fun clearBlocks()

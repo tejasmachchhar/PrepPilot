@@ -58,7 +58,7 @@ class RecoveryMigrationTest {
 
         db = PrepDatabase.build(context, dbName)
         val database = db!!.openHelper.writableDatabase
-        assertEquals(7, database.version)
+        assertEquals(9, database.version)
 
         // Existing project and its data survive untouched.
         val project = db!!.projectDao().getById(1)
@@ -110,7 +110,7 @@ class RecoveryMigrationTest {
         // Room stores the v7 identity hash, so a mismatch would have thrown above.
         database.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
             assertTrue(cursor.moveToFirst())
-            assertEquals(7, database.version)
+            assertEquals(9, database.version)
         }
     }
 

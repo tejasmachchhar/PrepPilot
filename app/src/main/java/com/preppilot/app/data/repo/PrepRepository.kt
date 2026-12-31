@@ -12,6 +12,10 @@ import com.preppilot.app.data.db.DailyAvailabilityOverrideEntity
 import com.preppilot.app.data.db.DailyPlanBlockEntity
 import com.preppilot.app.data.db.ErrorLogEntity
 import com.preppilot.app.data.db.ExamPhaseEntity
+import com.preppilot.app.data.db.GuidedDayProgressEntity
+import com.preppilot.app.data.db.GuidedMockResultEntity
+import com.preppilot.app.data.db.GuidedPlanEntity
+import com.preppilot.app.data.db.GuidedRevisionCompletionEntity
 import com.preppilot.app.data.db.ImportSessionEntity
 import com.preppilot.app.data.db.MasteryStepEntity
 import com.preppilot.app.data.db.MasteryTemplateEntity
@@ -45,6 +49,7 @@ import com.preppilot.app.domain.Dates
 import com.preppilot.app.domain.IntegrityChecker
 import com.preppilot.app.domain.IntegrityIssue
 import com.preppilot.app.domain.MasteryStatus
+import com.preppilot.app.domain.MockEngine
 import com.preppilot.app.domain.PlanKind
 import com.preppilot.app.domain.PlanResult
 import com.preppilot.app.domain.PlanningEngine
@@ -58,6 +63,20 @@ import com.preppilot.app.domain.ShieldEngine
 import com.preppilot.app.domain.ShieldRequiredException
 import com.preppilot.app.domain.WorkloadEstimator
 import com.preppilot.app.domain.withPolicy
+import com.preppilot.app.domain.aiplan.GuidedPlanDocument
+import com.preppilot.app.domain.aiplan.GuidedPlanDocumentCodec
+import com.preppilot.app.domain.aiplan.GuidedPlanImportResult
+import com.preppilot.app.domain.aiplan.GuidedPlanImporter
+import com.preppilot.app.domain.aiplan.GuidedPlanNormalizer
+import com.preppilot.app.domain.aiplan.GuidedPlanReview
+import com.preppilot.app.domain.aiplan.GuidedPlanTopic
+import com.preppilot.app.domain.aiplan.GuidedPlanValidator
+import com.preppilot.app.domain.aiplan.GuidedMockScoring
+import com.preppilot.app.domain.aiplan.GuidedRevisionStatus
+import com.preppilot.app.domain.aiplan.GuidedTrackerCodec
+import com.preppilot.app.domain.aiplan.GuidedTrackerMockScore
+import com.preppilot.app.domain.aiplan.GuidedTrackerTopic
+import com.preppilot.app.domain.aiplan.GuidedPlanTracker
 import com.preppilot.app.domain.syllabusimport.ConflictChoice
 import com.preppilot.app.domain.syllabusimport.FieldMergePolicy
 import com.preppilot.app.domain.syllabusimport.ImportCounts
@@ -178,7 +197,7 @@ class PrepRepository(
     private val context: Context,
     private val db: PrepDatabase,
     private val preferences: AppPreferences,
-) {
+) : GuidedPlanImporter, GuidedTrackerRepository {
     private val dataVersion = MutableStateFlow(0L)
 
     /** One commit at a time per project, even across wizard instances. */
@@ -196,6 +215,12 @@ class PrepRepository(
     )
 
     private val importFlights = ConcurrentHashMap<Long, ImportFlight>()
+
+    /** Serializes guided-plan commits so one fingerprint can never create two projects. */
+    private val guidedPlanImportLock = Mutex()
+
+    /** Serializes lazy topic creation and guided mock saves per repository instance. */
+    private val guidedTrackerLock = Mutex()
 
     private fun importLock(projectId: Long): Mutex =
         importLocks.getOrPut(projectId) { Mutex() }
@@ -331,6 +356,10 @@ class PrepRepository(
         val syllabusImports = db.syllabusImportDao().getImports(projectId)
         val reviews = db.planDao().getReviews(projectId)
         val shieldEvents = db.planDao().getShieldEvents(projectId)
+        val guidedPlan = db.guidedPlanDao().getGuidedPlan(projectId)
+        val guidedDayProgress = db.guidedTrackerDao().getDayProgress(projectId)
+        val guidedRevisionCompletions = db.guidedTrackerDao().getRevisionCompletions(projectId)
+        val guidedMockResults = db.guidedTrackerDao().getMockResults(projectId)
         val settings = db.settingsDao().getSettings() ?: AppSettingsEntity()
         ProjectSnapshot(
             project = project,
@@ -360,6 +389,10 @@ class PrepRepository(
             syllabusImports = syllabusImports,
             reviews = reviews,
             shieldEvents = shieldEvents,
+            guidedPlan = guidedPlan,
+            guidedDayProgress = guidedDayProgress,
+            guidedRevisionCompletions = guidedRevisionCompletions,
+            guidedMockResults = guidedMockResults,
             settings = settings,
             syncMetadata = db.settingsDao().getSyncMetadata(),
         )
@@ -448,6 +481,793 @@ class PrepRepository(
                 bonusHours = 0.0,
             )
         }
+
+    // ------------------------------------------------------------- guided plan
+    override fun observeGuidedPlan(projectId: Long): Flow<GuidedPlanEntity?> =
+        db.guidedPlanDao().observeGuidedPlan(projectId)
+
+    override suspend fun guidedPlan(projectId: Long): GuidedPlanEntity? =
+        db.guidedPlanDao().getGuidedPlan(projectId)
+
+    /**
+     * Commits a reviewed guided plan atomically.
+     *
+     * A new project, one exam phase, deterministic syllabus subjects/topics
+     * (`gp:` import keys) and one guided plan row are written in a single
+     * transaction. No availability profile, weekly plan, daily block, session,
+     * mock, mastery row or PlanningEngine call is involved.
+     *
+     * Re-importing the same canonical document returns the original project
+     * instead of creating a duplicate.
+     */
+    override suspend fun importGuidedPlan(review: GuidedPlanReview): GuidedPlanImportResult =
+        guidedPlanImportLock.withLock {
+            val today = Dates.today()
+            val intake = review.intake.normalized()
+            val document = GuidedPlanNormalizer.normalize(review.document, intake, today)
+            val validation = GuidedPlanValidator.validate(document)
+            require(validation.errors.isEmpty()) {
+                validation.errors.joinToString(" ")
+            }
+            val encoded = GuidedPlanDocumentCodec.encode(document)
+            val fingerprint = GuidedPlanDocumentCodec.fingerprint(document)
+
+            var result: GuidedPlanImportResult? = null
+            db.withTransaction {
+                val existing = db.guidedPlanDao().getByFingerprint(fingerprint)
+                if (existing != null) {
+                    result = GuidedPlanImportResult(
+                        projectId = existing.projectId,
+                        guidedPlanId = existing.id,
+                        fingerprint = fingerprint,
+                        created = false,
+                    )
+                    return@withTransaction
+                }
+
+                val now = System.currentTimeMillis()
+                val start = Dates.parse(document.plan.startDate)
+                    ?: intake.resolvedStartDate(today)
+                val totalDays = document.days.size.takeIf { it > 0 }
+                    ?: document.plan.totalDays.coerceAtLeast(1)
+                val end = start.plusDays((totalDays - 1).toLong())
+
+                val examName = document.exam.name.trim()
+                    .ifBlank { intake.examName.trim() }
+                    .ifBlank { "Guided study plan" }
+                val authority = document.exam.conductingBody?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: intake.conductingBody.trim().takeIf { it.isNotEmpty() }
+                val targetPost = document.exam.post?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: intake.examName.trim().takeIf { it.isNotEmpty() }
+
+                val projectId = db.projectDao().insert(
+                    ProjectEntity(
+                        name = examName,
+                        examName = examName,
+                        description = "",
+                        startDate = Dates.format(start),
+                        endDate = Dates.format(end),
+                        language = "English",
+                        colorArgb = 0xFF0F2A56,
+                        priority = 2,
+                        isArchived = false,
+                        onboardingStep = 7,
+                        planGeneratedAt = null,
+                        examAuthority = authority,
+                        targetPost = targetPost,
+                        notificationUrl = intake.sourceLink.trim().takeIf { it.isNotEmpty() },
+                        createdAt = now,
+                        updatedAt = now,
+                    ),
+                )
+
+                val phaseId = db.projectDao().insertPhase(
+                    buildGuidedPhase(projectId, document, intake, start, end),
+                )
+
+                val groups = LinkedHashMap<String, MutableList<GuidedPlanTopic>>()
+                document.topics.forEach { topic ->
+                    val key = "${topic.part.trim().lowercase()}|${topic.section.trim().lowercase()}"
+                    groups.getOrPut(key) { mutableListOf() }.add(topic)
+                }
+                var subjectOrder = 0
+                var topicOrder = 0
+                groups.forEach { (_, topics) ->
+                    val first = topics.first()
+                    val part = first.part.trim()
+                    val section = first.section.trim()
+                    val subjectName = section.ifBlank {
+                        if (part.isNotBlank()) "Part ${part.uppercase()}" else "Syllabus"
+                    }
+                    val subjectKey = "gp:subject:${guidedSlug(part.ifBlank { "general" })}:" +
+                        guidedSlug(section.ifBlank { "general" })
+                    val subjectPriority = topics.mapNotNull { it.priority }
+                        .minOrNull()?.coerceIn(1, 3) ?: 2
+                    val subjectId = db.syllabusDao().insertSubject(
+                        SubjectEntity(
+                            projectId = projectId,
+                            phaseId = phaseId,
+                            importedKey = subjectKey,
+                            name = subjectName,
+                            priority = subjectPriority,
+                            orderIndex = subjectOrder++,
+                            isActive = true,
+                            notes = "",
+                            origin = "IMPORTED",
+                        ),
+                    )
+                    topics.forEach { topic ->
+                        val topicKey = "gp:topic:${guidedSlug(topic.id.ifBlank { "topic-${topicOrder + 1}" })}"
+                        val estimated = topic.estimatedHours?.takeIf { it > 0 }
+                            ?: DEFAULT_GUIDED_TOPIC_HOURS
+                        db.syllabusDao().insertTopic(
+                            TopicEntity(
+                                projectId = projectId,
+                                subjectId = subjectId,
+                                phaseId = phaseId,
+                                name = topic.name.trim(),
+                                priority = (topic.priority ?: 2).coerceIn(1, 3),
+                                estimatedHours = estimated,
+                                notes = "",
+                                importedKey = topicKey,
+                                targetQuestionCount = topic.mcqTarget,
+                                orderIndex = topicOrder++,
+                                isActive = true,
+                                createdAt = now,
+                                origin = "IMPORTED",
+                            ),
+                        )
+                    }
+                }
+
+                val warnings = (review.warnings + validation.warnings).distinct()
+                val planId = db.guidedPlanDao().insert(
+                    GuidedPlanEntity(
+                        projectId = projectId,
+                        schemaVersion = document.schemaVersion,
+                        fingerprint = fingerprint,
+                        documentJson = encoded,
+                        warningsJson = JSONArray(warnings).toString(),
+                        sourceFormat = review.sourceFormat?.name,
+                        promptTemplateId = review.promptTemplateId,
+                        promptTemplateVersion = review.promptTemplateVersion,
+                        sourceReply = review.rawReply,
+                        createdAt = now,
+                        updatedAt = now,
+                    ),
+                )
+                result = GuidedPlanImportResult(
+                    projectId = projectId,
+                    guidedPlanId = planId,
+                    fingerprint = fingerprint,
+                    created = true,
+                )
+            }
+
+            val committed = result
+                ?: throw IllegalStateException("Guided plan import did not produce a result.")
+            preferences.setSelectedProject(committed.projectId)
+            invalidate()
+            committed
+        }
+
+    private fun buildGuidedPhase(
+        projectId: Long,
+        document: GuidedPlanDocument,
+        intake: com.preppilot.app.domain.aiplan.GuidedPlanIntake,
+        start: LocalDate,
+        end: LocalDate,
+    ): ExamPhaseEntity {
+        val pattern = document.pattern
+        val sections = JSONArray()
+        pattern.parts.forEach { part ->
+            val obj = JSONObject()
+            obj.put("name", part.name)
+            obj.put("maxMarks", part.marks ?: 0.0)
+            obj.put("questions", part.questions ?: 0)
+            if (part.id.isNotBlank()) obj.put("id", part.id)
+            part.qualifyingPercent?.let { obj.put("qualifyingPercent", it) }
+            part.qualifyingMarks?.let { obj.put("qualifyingMarks", it) }
+            part.targetMinMarks?.let { obj.put("targetMinMarks", it) }
+            part.targetMaxMarks?.let { obj.put("targetMaxMarks", it) }
+            sections.put(obj)
+        }
+        val totalQuestions = pattern.totalQuestions
+            ?: pattern.parts.sumOf { it.questions ?: 0 }
+        val totalMarks = pattern.totalMarks
+            ?: pattern.parts.mapNotNull { it.marks }.takeIf { it.isNotEmpty() }?.sum()
+            ?: 0.0
+        val durationMinutes = pattern.durationMinutes ?: 0
+        val negativeMarking = pattern.negativeMarking?.let { kotlin.math.abs(it) } ?: 0.0
+        val marksPerCorrect = if (totalQuestions > 0 && totalMarks > 0) {
+            totalMarks / totalQuestions
+        } else {
+            1.0
+        }
+        val examDate = document.plan.examDate?.let(Dates::parse)?.let(Dates::format)
+            ?: intake.examDate?.let(Dates::format)
+            ?: Dates.format(end)
+        val phaseName = document.exam.name.trim()
+            .ifBlank { intake.examName.trim() }
+            .ifBlank { "Exam" }
+        return ExamPhaseEntity(
+            projectId = projectId,
+            name = phaseName,
+            examDate = examDate,
+            prepDeadline = null,
+            importedKey = "gp:phase:1",
+            totalQuestions = totalQuestions,
+            maxMarks = totalMarks,
+            durationMinutes = durationMinutes,
+            marksPerCorrect = marksPerCorrect,
+            negativeMarking = negativeMarking,
+            sectionsJson = sections.toString(),
+            orderIndex = 0,
+        )
+    }
+
+    private fun guidedSlug(raw: String): String =
+        raw.trim().lowercase()
+            .replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-')
+            .ifBlank { "x" }
+
+    private companion object {
+        const val DEFAULT_GUIDED_TOPIC_HOURS = 4.0
+    }
+
+    // ------------------------------------------------------- guided tracker
+    override fun observeGuidedDayProgress(projectId: Long): Flow<List<GuidedDayProgressEntity>> =
+        db.guidedTrackerDao().observeDayProgress(projectId)
+
+    override suspend fun guidedDayProgress(projectId: Long): List<GuidedDayProgressEntity> =
+        db.guidedTrackerDao().getDayProgress(projectId)
+
+    override fun observeGuidedRevisionCompletions(projectId: Long): Flow<List<GuidedRevisionCompletionEntity>> =
+        db.guidedTrackerDao().observeRevisionCompletions(projectId)
+
+    override suspend fun guidedRevisionCompletions(projectId: Long): List<GuidedRevisionCompletionEntity> =
+        db.guidedTrackerDao().getRevisionCompletions(projectId)
+
+    override fun observeGuidedMockResults(projectId: Long): Flow<List<GuidedMockResultEntity>> =
+        db.guidedTrackerDao().observeMockResults(projectId)
+
+    override suspend fun guidedMockResults(projectId: Long): List<GuidedMockResultEntity> =
+        db.guidedTrackerDao().getMockResults(projectId)
+
+    override fun observeTopics(projectId: Long): Flow<List<TopicEntity>> =
+        db.syllabusDao().observeTopics(projectId)
+
+    override fun observeSubjects(projectId: Long): Flow<List<SubjectEntity>> =
+        db.syllabusDao().observeSubjects(projectId)
+
+    override fun observeSessions(projectId: Long): Flow<List<StudySessionEntity>> =
+        db.sessionDao().observeByProject(projectId)
+
+    override suspend fun setGuidedTechnicalDone(
+        projectId: Long,
+        dayNumber: Int,
+        done: Boolean,
+        onDate: LocalDate,
+    ) {
+        require(dayNumber > 0) { "Day number must be positive." }
+        db.withTransaction {
+            val dao = db.guidedTrackerDao()
+            val existing = dao.getDayProgressFor(projectId, dayNumber)
+            val now = System.currentTimeMillis()
+            val base = existing ?: GuidedDayProgressEntity(projectId = projectId, dayNumber = dayNumber)
+            val updated = if (done) {
+                val doneOn = if (existing?.technicalDone == true) {
+                    existing.technicalDoneOn ?: Dates.format(onDate)
+                } else {
+                    Dates.format(onDate)
+                }
+                base.copy(
+                    technicalDone = true,
+                    technicalDoneOn = doneOn,
+                    updatedAt = now,
+                )
+            } else {
+                base.copy(
+                    technicalDone = false,
+                    technicalDoneOn = null,
+                    updatedAt = now,
+                )
+            }
+            dao.upsertDayProgress(updated)
+            if (!done) {
+                dao.deleteRevisionCompletionsForDay(projectId, dayNumber)
+            }
+        }
+        invalidate()
+    }
+
+    override suspend fun setGuidedPartADone(
+        projectId: Long,
+        dayNumber: Int,
+        done: Boolean,
+        onDate: LocalDate,
+    ) {
+        require(dayNumber > 0) { "Day number must be positive." }
+        db.withTransaction {
+            val dao = db.guidedTrackerDao()
+            val existing = dao.getDayProgressFor(projectId, dayNumber)
+            val now = System.currentTimeMillis()
+            val base = existing ?: GuidedDayProgressEntity(projectId = projectId, dayNumber = dayNumber)
+            val updated = if (done) {
+                val doneOn = if (existing?.partADone == true) {
+                    existing.partADoneOn ?: Dates.format(onDate)
+                } else {
+                    Dates.format(onDate)
+                }
+                base.copy(partADone = true, partADoneOn = doneOn, updatedAt = now)
+            } else {
+                base.copy(partADone = false, partADoneOn = null, updatedAt = now)
+            }
+            dao.upsertDayProgress(updated)
+        }
+        invalidate()
+    }
+
+    override suspend fun setGuidedChecklistItem(
+        projectId: Long,
+        dayNumber: Int,
+        index: Int,
+        checked: Boolean,
+        checklistSize: Int,
+    ) {
+        if (checklistSize <= 0 || index !in 0 until checklistSize) return
+        db.withTransaction {
+            val dao = db.guidedTrackerDao()
+            val existing = dao.getDayProgressFor(projectId, dayNumber)
+            val values = GuidedTrackerCodec.decodeChecklist(existing?.checklistJson).toMutableList()
+            val normalized = MutableList(checklistSize) { position ->
+                values.getOrNull(position) ?: false
+            }
+            normalized[index] = checked
+            val base = existing ?: GuidedDayProgressEntity(projectId = projectId, dayNumber = dayNumber)
+            dao.upsertDayProgress(
+                base.copy(
+                    checklistJson = GuidedTrackerCodec.encodeChecklist(normalized),
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+        invalidate()
+    }
+
+    override suspend fun markGuidedRevision(
+        projectId: Long,
+        sourceDayNumber: Int,
+        cycleIndex: Int,
+        status: GuidedRevisionStatus,
+        onDate: LocalDate,
+    ) {
+        require(sourceDayNumber > 0) { "Source day number must be positive." }
+        require(cycleIndex >= 0) { "Revision cycle index cannot be negative." }
+        require(status == GuidedRevisionStatus.DONE || status == GuidedRevisionStatus.SKIPPED) {
+            "Revision status must be DONE or SKIPPED."
+        }
+        db.withTransaction {
+            val dao = db.guidedTrackerDao()
+            val existing = dao.getRevisionCompletion(projectId, sourceDayNumber, cycleIndex)
+            val base = existing ?: GuidedRevisionCompletionEntity(
+                projectId = projectId,
+                sourceDayNumber = sourceDayNumber,
+                cycleIndex = cycleIndex,
+                status = status.name,
+            )
+            dao.upsertRevisionCompletion(
+                base.copy(
+                    status = status.name,
+                    completedOn = Dates.format(onDate),
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+        invalidate()
+    }
+
+    suspend fun markGuidedRevision(
+        projectId: Long,
+        sourceDayNumber: Int,
+        cycleIndex: Int,
+        status: String,
+        onDate: LocalDate,
+    ) = markGuidedRevision(
+        projectId,
+        sourceDayNumber,
+        cycleIndex,
+        runCatching { GuidedRevisionStatus.valueOf(status.trim().uppercase()) }
+            .getOrElse { throw IllegalArgumentException("Revision status must be DONE or SKIPPED.") },
+        onDate,
+    )
+
+    override suspend fun clearGuidedRevision(projectId: Long, sourceDayNumber: Int, cycleIndex: Int) {
+        db.guidedTrackerDao().deleteRevisionCompletion(projectId, sourceDayNumber, cycleIndex)
+        invalidate()
+    }
+
+    override suspend fun resolveGuidedPracticeTarget(
+        projectId: Long,
+        dayNumber: Int,
+        part: GuidedPracticePart,
+    ): GuidedPracticeTarget = guidedTrackerLock.withLock {
+        var result: GuidedPracticeTarget? = null
+        db.withTransaction {
+            val planEntity = db.guidedPlanDao().getGuidedPlan(projectId)
+                ?: throw IllegalStateException("No guided plan is imported for this project.")
+            val document = GuidedPlanDocumentCodec.decode(planEntity.documentJson)
+                ?: throw IllegalStateException("The stored guided plan could not be read.")
+            val day = document.days.firstOrNull { it.day == dayNumber }
+                ?: throw IllegalArgumentException("Day $dayNumber is not in the guided plan.")
+            val phases = db.projectDao().getPhases(projectId)
+            val phase = phases.firstOrNull { it.importedKey == "gp:phase:1" } ?: phases.firstOrNull()
+            val subjects = db.syllabusDao().getSubjects(projectId)
+            val allTopics = db.syllabusDao().getAllTopicsForProject(projectId)
+            val activeTopics = allTopics.filter { it.deletedAt == null }
+            val subjectsById = subjects.associateBy { it.id }
+            val appendixKeys = document.topics.associateBy { "gp:topic:${guidedSlug(it.id)}" }
+            fun classify(topic: TopicEntity): com.preppilot.app.domain.aiplan.GuidedMcqPart? {
+                val subject = subjectsById[topic.subjectId]
+                return GuidedPlanTracker.classifyTopic(
+                    document,
+                    GuidedTrackerTopic(
+                        id = topic.id,
+                        name = topic.name,
+                        importedKey = topic.importedKey,
+                        subjectId = topic.subjectId,
+                        subjectName = subject?.name.orEmpty(),
+                        subjectImportedKey = subject?.importedKey,
+                        createdAt = topic.createdAt,
+                    ),
+                    appendixKeys,
+                )
+            }
+            fun targetOf(topic: TopicEntity, created: Boolean) = GuidedPracticeTarget(
+                subjectId = topic.subjectId,
+                topicId = topic.id,
+                topicName = topic.name,
+                created = created,
+            )
+            fun existingSubject(key: String): SubjectEntity? =
+                subjects.firstOrNull { it.importedKey == key }
+
+            val now = System.currentTimeMillis()
+            when (part) {
+                GuidedPracticePart.TECHNICAL -> {
+                    day.technicalTopicIds.forEach { id ->
+                        val key = "gp:topic:${guidedSlug(id)}"
+                        activeTopics.firstOrNull { it.importedKey == key }?.let {
+                            result = targetOf(it, created = false)
+                            return@withTransaction
+                        }
+                    }
+                    val text = day.technicalTopic.trim()
+                    if (text.isNotEmpty()) {
+                        activeTopics.firstOrNull { topic ->
+                            topic.name.trim().equals(text, ignoreCase = true) &&
+                                classify(topic) == com.preppilot.app.domain.aiplan.GuidedMcqPart.TECHNICAL
+                        }?.let {
+                            result = targetOf(it, created = false)
+                            return@withTransaction
+                        }
+                    }
+                    val topicName = text.ifBlank { "Day $dayNumber technical" }
+                    val topicKey = "gp:day:${guidedSlug(topicName)}"
+                    activeTopics.firstOrNull { it.importedKey == topicKey }?.let {
+                        result = targetOf(it, created = false)
+                        return@withTransaction
+                    }
+                    val subjectKey = "gp:subject:other-technical"
+                    val subject = existingSubject(subjectKey) ?: run {
+                        val id = db.syllabusDao().insertSubject(
+                            SubjectEntity(
+                                projectId = projectId,
+                                phaseId = phase?.id,
+                                importedKey = subjectKey,
+                                name = "Other technical topics",
+                                priority = 2,
+                                orderIndex = subjects.size,
+                                isActive = true,
+                                notes = "",
+                                origin = "IMPORTED",
+                            ),
+                        )
+                        SubjectEntity(
+                            id = id,
+                            projectId = projectId,
+                            phaseId = phase?.id,
+                            importedKey = subjectKey,
+                            name = "Other technical topics",
+                            priority = 2,
+                            orderIndex = subjects.size,
+                            isActive = true,
+                            notes = "",
+                            origin = "IMPORTED",
+                        )
+                    }
+                    val topicId = db.syllabusDao().insertTopic(
+                        TopicEntity(
+                            projectId = projectId,
+                            subjectId = subject.id,
+                            phaseId = phase?.id,
+                            name = topicName,
+                            priority = 2,
+                            estimatedHours = 0.0,
+                            notes = "",
+                            importedKey = topicKey,
+                            targetQuestionCount = null,
+                            orderIndex = (allTopics.maxOfOrNull { it.orderIndex } ?: -1) + 1,
+                            isActive = true,
+                            createdAt = now,
+                            origin = "IMPORTED",
+                        ),
+                    )
+                    result = GuidedPracticeTarget(
+                        subjectId = subject.id,
+                        topicId = topicId,
+                        topicName = topicName,
+                        created = true,
+                    )
+                }
+                GuidedPracticePart.PART_A -> {
+                    val text = day.partATopic.trim()
+                    val topicName = text.ifBlank { "Day $dayNumber Part A" }
+                    if (text.isNotEmpty()) {
+                        activeTopics.firstOrNull { topic ->
+                            topic.name.trim().equals(text, ignoreCase = true) &&
+                                classify(topic) == com.preppilot.app.domain.aiplan.GuidedMcqPart.PART_A
+                        }?.let {
+                            result = targetOf(it, created = false)
+                            return@withTransaction
+                        }
+                    }
+                    val topicKey = "gp:parta:${guidedSlug(topicName)}"
+                    activeTopics.firstOrNull { it.importedKey == topicKey }?.let {
+                        result = targetOf(it, created = false)
+                        return@withTransaction
+                    }
+                    val subjectKey = "gp:subject:part-a-daily"
+                    val subject = existingSubject(subjectKey) ?: run {
+                        val id = db.syllabusDao().insertSubject(
+                            SubjectEntity(
+                                projectId = projectId,
+                                phaseId = phase?.id,
+                                importedKey = subjectKey,
+                                name = "Part A – Daily Practice",
+                                priority = 2,
+                                orderIndex = subjects.size,
+                                isActive = true,
+                                notes = "",
+                                origin = "IMPORTED",
+                            ),
+                        )
+                        SubjectEntity(
+                            id = id,
+                            projectId = projectId,
+                            phaseId = phase?.id,
+                            importedKey = subjectKey,
+                            name = "Part A – Daily Practice",
+                            priority = 2,
+                            orderIndex = subjects.size,
+                            isActive = true,
+                            notes = "",
+                            origin = "IMPORTED",
+                        )
+                    }
+                    val topicId = db.syllabusDao().insertTopic(
+                        TopicEntity(
+                            projectId = projectId,
+                            subjectId = subject.id,
+                            phaseId = phase?.id,
+                            name = topicName,
+                            priority = 2,
+                            estimatedHours = 0.0,
+                            notes = "",
+                            importedKey = topicKey,
+                            targetQuestionCount = null,
+                            orderIndex = (allTopics.maxOfOrNull { it.orderIndex } ?: -1) + 1,
+                            isActive = true,
+                            createdAt = now,
+                            origin = "IMPORTED",
+                        ),
+                    )
+                    result = GuidedPracticeTarget(
+                        subjectId = subject.id,
+                        topicId = topicId,
+                        topicName = topicName,
+                        created = true,
+                    )
+                }
+            }
+        }
+        invalidate()
+        result ?: throw IllegalStateException("Could not resolve a practice topic.")
+    }
+
+    override suspend fun saveGuidedMockResult(
+        projectId: Long,
+        mockNumber: Int,
+        input: GuidedMockResultInput,
+    ) {
+        require(mockNumber > 0) { "Mock number must be positive." }
+        guidedTrackerLock.withLock {
+            db.withTransaction {
+                val planEntity = db.guidedPlanDao().getGuidedPlan(projectId)
+                    ?: throw IllegalStateException("No guided plan is imported for this project.")
+                val document = GuidedPlanDocumentCodec.decode(planEntity.documentJson)
+                    ?: throw IllegalStateException("The stored guided plan could not be read.")
+                val pattern = document.pattern
+                val dao = db.guidedTrackerDao()
+                val existingResult = dao.getMockResult(projectId, mockNumber)
+                val now = System.currentTimeMillis()
+                val availability = GuidedMockScoring.availability(pattern)
+                if (availability.usable) {
+                    val countsA = input.partACounts
+                    val countsB = input.partBCounts
+                    require(countsA != null && countsB != null) {
+                        "Part A and Part B counts are required for counts mode."
+                    }
+                    val scoring = GuidedMockScoring.evaluate(pattern, countsA, countsB)
+                    require(scoring.errors.isEmpty()) {
+                        scoring.errors.joinToString("\n") { it.message }
+                    }
+                    val phases = db.projectDao().getPhases(projectId)
+                    val phase = phases.firstOrNull { it.importedKey == "gp:phase:1" } ?: phases.firstOrNull()
+                    val purpose = document.mocks.firstOrNull { it.number == mockNumber }
+                        ?.purpose?.trim().orEmpty()
+                    val name = buildString {
+                        append("Guided Mock ")
+                        append(mockNumber)
+                        if (purpose.isNotEmpty()) append(" – ").append(purpose)
+                    }
+                    val importedKey = "gp:mock:$mockNumber"
+                    val existingLinked = existingResult?.linkedMockId?.let { db.mockDao().getMock(it) }
+                    val existingByKey = db.mockDao().getMocks(projectId)
+                        .firstOrNull { it.importedKey == importedKey }
+                    val targetExisting = existingLinked ?: existingByKey
+                    val mock = GuidedMockScoring.toMockEntity(
+                        result = scoring,
+                        projectId = projectId,
+                        phaseId = phase?.id,
+                        importedKey = importedKey,
+                        name = name,
+                        date = Dates.format(input.takenOn),
+                        durationMinutes = pattern.durationMinutes ?: 0,
+                        notes = input.notes.trim(),
+                        createdAt = targetExisting?.createdAt ?: now,
+                        existingId = targetExisting?.id ?: 0,
+                    )
+                    val sections = GuidedMockScoring.toSectionEntities(
+                        scoring,
+                        mockId = targetExisting?.id ?: 0,
+                    )
+                    val issues = MockEngine.validate(mock, sections)
+                    require(issues.isEmpty()) { issues.joinToString("\n") }
+                    val mockId = if (targetExisting != null) {
+                        db.mockDao().updateMock(mock.copy(id = targetExisting.id, createdAt = targetExisting.createdAt))
+                        db.mockDao().deleteSections(targetExisting.id)
+                        if (sections.isNotEmpty()) {
+                            db.mockDao().insertSections(
+                                sections.mapIndexed { index, section ->
+                                    section.copy(id = 0, mockId = targetExisting.id, orderIndex = index)
+                                },
+                            )
+                        }
+                        targetExisting.id
+                    } else {
+                        val id = db.mockDao().insertMock(mock)
+                        if (sections.isNotEmpty()) {
+                            db.mockDao().insertSections(
+                                sections.mapIndexed { index, section ->
+                                    section.copy(id = 0, mockId = id, orderIndex = index)
+                                },
+                            )
+                        }
+                        id
+                    }
+                    val scores = scoring.parts.map { part ->
+                        GuidedTrackerMockScore(
+                            partId = part.partId,
+                            name = part.name,
+                            marks = part.marksObtained,
+                            maxMarks = part.maxMarks,
+                            correct = part.correct,
+                            incorrect = part.incorrect,
+                            unattempted = part.unattempted,
+                        )
+                    }
+                    val base = existingResult ?: GuidedMockResultEntity(
+                        projectId = projectId,
+                        mockNumber = mockNumber,
+                        takenOn = Dates.format(input.takenOn),
+                    )
+                    dao.upsertMockResult(
+                        base.copy(
+                            scoresJson = GuidedTrackerCodec.encodeScores(scores),
+                            partAMarks = scoring.partAMarks,
+                            partBMarks = scoring.partBMarks,
+                            totalMarks = scoring.totalMarks,
+                            takenOn = Dates.format(input.takenOn),
+                            notes = input.notes.trim(),
+                            linkedMockId = mockId,
+                            createdAt = existingResult?.createdAt ?: now,
+                            updatedAt = now,
+                        ),
+                    )
+                } else {
+                    val manual = GuidedMockScoring.evaluateManual(
+                        pattern,
+                        input.partAMarks,
+                        input.partBMarks,
+                    )
+                    require(manual.errors.isEmpty()) {
+                        manual.errors.joinToString("\n") { it.message }
+                    }
+                    // Manual mode never keeps a linked Insights mock.
+                    existingResult?.linkedMockId?.let { linkedId ->
+                        db.mockDao().deleteSections(linkedId)
+                        db.mockDao().deleteMock(linkedId)
+                    }
+                    val pair = GuidedMockScoring.identifyParts(pattern.parts)
+                    val scores = listOf(
+                        GuidedTrackerMockScore(
+                            partId = pair?.first?.id.orEmpty(),
+                            name = pair?.first?.name?.trim()?.ifBlank { "Part A" } ?: "Part A",
+                            marks = manual.partAMarks ?: 0.0,
+                            maxMarks = manual.partAMaxMarks,
+                        ),
+                        GuidedTrackerMockScore(
+                            partId = pair?.second?.id.orEmpty(),
+                            name = pair?.second?.name?.trim()?.ifBlank { "Part B" } ?: "Part B",
+                            marks = manual.partBMarks ?: 0.0,
+                            maxMarks = manual.partBMaxMarks,
+                        ),
+                    )
+                    val base = existingResult ?: GuidedMockResultEntity(
+                        projectId = projectId,
+                        mockNumber = mockNumber,
+                        takenOn = Dates.format(input.takenOn),
+                    )
+                    dao.upsertMockResult(
+                        base.copy(
+                            scoresJson = GuidedTrackerCodec.encodeScores(scores),
+                            partAMarks = manual.partAMarks,
+                            partBMarks = manual.partBMarks,
+                            totalMarks = manual.totalMarks,
+                            takenOn = Dates.format(input.takenOn),
+                            notes = input.notes.trim(),
+                            linkedMockId = null,
+                            createdAt = existingResult?.createdAt ?: now,
+                            updatedAt = now,
+                        ),
+                    )
+                }
+            }
+            invalidate()
+        }
+    }
+
+    override suspend fun deleteGuidedMockResult(projectId: Long, mockNumber: Int) {
+        guidedTrackerLock.withLock {
+            var changed = false
+            db.withTransaction {
+                val dao = db.guidedTrackerDao()
+                val result = dao.getMockResult(projectId, mockNumber) ?: return@withTransaction
+                changed = true
+                dao.deleteMockResult(projectId, mockNumber)
+                result.linkedMockId?.let { linkedId ->
+                    val mock = db.mockDao().getMock(linkedId)
+                    if (mock != null) {
+                        db.mockDao().deleteSections(linkedId)
+                        db.mockDao().deleteMock(linkedId)
+                    }
+                }
+            }
+            if (changed) invalidate()
+        }
+    }
 
     suspend fun updateProject(project: ProjectEntity) {
         db.projectDao().update(project.copy(updatedAt = System.currentTimeMillis()))
@@ -2860,7 +3680,7 @@ class PrepRepository(
     }
 
     // ------------------------------------------------------------- sessions
-    suspend fun logSession(session: NewSession): LogResult {
+    override suspend fun logSession(session: NewSession): LogResult {
         session.duplicateCheck()
         val existing = db.sessionDao().getByClientId(session.clientId)
         if (existing != null) return LogResult(existing.id, duplicate = true)

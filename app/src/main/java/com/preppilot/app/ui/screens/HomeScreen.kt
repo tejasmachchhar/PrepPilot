@@ -58,6 +58,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -111,6 +112,8 @@ fun HomeScreen(
     onNewProject: () -> Unit,
     onAddMaterials: () -> Unit = {},
     onOpenRecovery: () -> Unit = {},
+    onOpenGuidedPlan: () -> Unit = {},
+    onOpenGuidedTracker: () -> Unit = {},
 ) {
     val vm: HomeViewModel = viewModel(
         key = "home-$projectId",
@@ -308,6 +311,30 @@ fun HomeScreen(
                                     )
                                     Spacer(Modifier.height(10.dp))
                                     OutlinedButton(onClick = onOpenSyllabus) { Text("Open syllabus") }
+                                }
+                            }
+                        }
+                        if (snap.guidedPlan != null) {
+                            item {
+                                SectionCard(
+                                    title = "Guided study plan",
+                                    subtitle = "Imported from your own AI reply",
+                                ) {
+                                    Text(
+                                        "Open the read-only day-wise schedule that was imported with this project.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    Button(
+                                        onClick = onOpenGuidedTracker,
+                                        modifier = Modifier.fillMaxWidth().testTag("home-open-tracker"),
+                                    ) { Text("Open tracker") }
+                                    Spacer(Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = onOpenGuidedPlan,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text("View full plan") }
                                 }
                             }
                         }

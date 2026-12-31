@@ -40,8 +40,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ImportSessionEntity::class,
         WeeklyReviewEntity::class,
         RecoveryShieldEventEntity::class,
+        GuidedPlanEntity::class,
+        GuidedDayProgressEntity::class,
+        GuidedRevisionCompletionEntity::class,
+        GuidedMockResultEntity::class,
     ],
-    version = 7,
+    version = 9,
     exportSchema = true,
 )
 abstract class PrepDatabase : RoomDatabase() {
@@ -57,6 +61,8 @@ abstract class PrepDatabase : RoomDatabase() {
     abstract fun mockDao(): MockDao
     abstract fun settingsDao(): SettingsDao
     abstract fun backupDao(): BackupDao
+    abstract fun guidedPlanDao(): GuidedPlanDao
+    abstract fun guidedTrackerDao(): GuidedTrackerDao
 
     companion object {
         const val NAME = "preppilot.db"
@@ -73,6 +79,8 @@ abstract class PrepDatabase : RoomDatabase() {
                      MIGRATION_4_5,
                      MIGRATION_5_6,
                      MIGRATION_6_7,
+                     MIGRATION_7_8,
+                     MIGRATION_8_9,
                  )
                 .fallbackToDestructiveMigrationOnDowngrade()
                 .build()
@@ -340,6 +348,103 @@ abstract class PrepDatabase : RoomDatabase() {
                 database.execSQL(
                     "CREATE INDEX IF NOT EXISTS index_recovery_shield_events_projectId " +
                         "ON recovery_shield_events(projectId)",
+                )
+            }
+        }
+
+        /**
+         * Guided AI Plan. Additive only: one new table, no existing row changes.
+         */
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    "CREATE TABLE IF NOT EXISTS guided_plans (" +
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "projectId INTEGER NOT NULL, " +
+                        "schemaVersion INTEGER NOT NULL, " +
+                        "fingerprint TEXT NOT NULL, " +
+                        "documentJson TEXT NOT NULL, " +
+                        "warningsJson TEXT NOT NULL, " +
+                        "sourceFormat TEXT, " +
+                        "promptTemplateId TEXT, " +
+                        "promptTemplateVersion INTEGER, " +
+                        "sourceReply TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL, " +
+                        "FOREIGN KEY(projectId) REFERENCES projects(id) ON DELETE CASCADE" +
+                        ")",
+                )
+                database.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_guided_plans_projectId " +
+                        "ON guided_plans(projectId)",
+                )
+                database.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_guided_plans_fingerprint " +
+                        "ON guided_plans(fingerprint)",
+                )
+            }
+        }
+
+
+        /**
+         * Guided plan tracking. Additive only: three new tables, no existing row changes.
+         */
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    "CREATE TABLE IF NOT EXISTS guided_day_progress (" +
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "projectId INTEGER NOT NULL, " +
+                        "dayNumber INTEGER NOT NULL, " +
+                        "technicalDone INTEGER NOT NULL, " +
+                        "technicalDoneOn TEXT, " +
+                        "partADone INTEGER NOT NULL, " +
+                        "partADoneOn TEXT, " +
+                        "checklistJson TEXT NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL, " +
+                        "FOREIGN KEY(projectId) REFERENCES projects(id) ON UPDATE NO ACTION ON DELETE CASCADE" +
+                        ")",
+                )
+                database.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_guided_day_progress_projectId_dayNumber " +
+                        "ON guided_day_progress(projectId, dayNumber)",
+                )
+                database.execSQL(
+                    "CREATE TABLE IF NOT EXISTS guided_revision_completions (" +
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "projectId INTEGER NOT NULL, " +
+                        "sourceDayNumber INTEGER NOT NULL, " +
+                        "cycleIndex INTEGER NOT NULL, " +
+                        "status TEXT NOT NULL, " +
+                        "completedOn TEXT, " +
+                        "updatedAt INTEGER NOT NULL, " +
+                        "FOREIGN KEY(projectId) REFERENCES projects(id) ON UPDATE NO ACTION ON DELETE CASCADE" +
+                        ")",
+                )
+                database.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_guided_revision_completions_projectId_sourceDayNumber_cycleIndex " +
+                        "ON guided_revision_completions(projectId, sourceDayNumber, cycleIndex)",
+                )
+                database.execSQL(
+                    "CREATE TABLE IF NOT EXISTS guided_mock_results (" +
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "projectId INTEGER NOT NULL, " +
+                        "mockNumber INTEGER NOT NULL, " +
+                        "scoresJson TEXT NOT NULL, " +
+                        "partAMarks REAL, " +
+                        "partBMarks REAL, " +
+                        "totalMarks REAL, " +
+                        "takenOn TEXT NOT NULL, " +
+                        "notes TEXT NOT NULL, " +
+                        "linkedMockId INTEGER, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL, " +
+                        "FOREIGN KEY(projectId) REFERENCES projects(id) ON UPDATE NO ACTION ON DELETE CASCADE" +
+                        ")",
+                )
+                database.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_guided_mock_results_projectId_mockNumber " +
+                        "ON guided_mock_results(projectId, mockNumber)",
                 )
             }
         }

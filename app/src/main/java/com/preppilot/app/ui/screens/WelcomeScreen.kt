@@ -59,6 +59,7 @@ fun WelcomeScreen(
     onStartSetup: () -> Unit,
     onRestoreBackup: () -> Unit,
     onImportWithAi: (String, LocalDate) -> Unit = { _, _ -> },
+    onCreateAiPlan: () -> Unit = {},
 ) {
     var showAiSetup by rememberSaveable { mutableStateOf(false) }
     val insets = WindowInsets.statusBars.asPaddingValues()
@@ -113,6 +114,22 @@ fun WelcomeScreen(
                 color = Color.White.copy(alpha = 0.84f),
             )
             Spacer(Modifier.height(26.dp))
+            Button(
+                onClick = onCreateAiPlan,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Icon(Icons.Filled.AutoGraph, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Create my AI study plan")
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Answer 4 quick questions. Get a prompt for your AI chat.",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.78f),
+            )
+            Spacer(Modifier.height(10.dp))
             Button(
                 onClick = { showAiSetup = true },
                 modifier = Modifier.fillMaxWidth(),

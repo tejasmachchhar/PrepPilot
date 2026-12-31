@@ -40,6 +40,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.material3.SelectableDates
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -482,6 +483,7 @@ fun DateField(
     date: LocalDate?,
     onDate: (LocalDate) -> Unit,
     modifier: Modifier = Modifier,
+    minDate: LocalDate? = null,
 ) {
     var show by remember { mutableStateOf(false) }
     Column(modifier) {
@@ -494,6 +496,15 @@ fun DateField(
     if (show) {
         val state = rememberDatePickerState(
             initialSelectedDateMillis = date?.atStartOfDay()?.toInstant(ZoneOffset.UTC)?.toEpochMilli(),
+            selectableDates = object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long): Boolean {
+                    if (minDate == null) return true
+                    val candidate = Instant.ofEpochMilli(utcTimeMillis)
+                        .atZone(ZoneOffset.UTC)
+                        .toLocalDate()
+                    return !candidate.isBefore(minDate)
+                }
+            },
         )
         DatePickerDialog(
             onDismissRequest = { show = false },

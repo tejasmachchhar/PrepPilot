@@ -1,6 +1,8 @@
 package com.preppilot.app.domain
 
 import com.preppilot.app.data.db.DailyPlanBlockEntity
+import com.preppilot.app.domain.aiplan.GuidedPlanDocumentCodec
+import com.preppilot.app.domain.aiplan.GuidedPlanValidator
 import com.preppilot.app.data.db.StudySessionEntity
 import com.preppilot.app.data.db.TopicWeeklyAllocationEntity
 import java.time.LocalDate
@@ -300,6 +302,43 @@ object IntegrityChecker {
             }
         }
 
+
+        // Guided AI Plan: report-only checks, never rewrite the stored plan.
+        snapshot.guidedPlan?.let { plan ->
+            if (plan.projectId != snapshot.project.id) {
+                issues += warning(
+                    "Guided plan belongs to another project",
+                    "Guided plan ${plan.id} references project ${plan.projectId}, not ${snapshot.project.id}.",
+                    "Guided plan",
+                )
+            }
+            val document = GuidedPlanDocumentCodec.decode(plan.documentJson)
+            if (document == null) {
+                issues += error(
+                    "Guided plan unreadable",
+                    "The stored guided plan document cannot be decoded.",
+                    "Guided plan",
+                )
+            } else {
+                val expectedFingerprint = GuidedPlanDocumentCodec.fingerprint(document)
+                if (plan.fingerprint != expectedFingerprint) {
+                    issues += warning(
+                        "Guided plan fingerprint mismatch",
+                        "The stored fingerprint does not match the plan document.",
+                        "Guided plan",
+                    )
+                }
+                val validation = GuidedPlanValidator.validate(document)
+                validation.errors.forEach { message ->
+                    issues += error("Guided plan: $message", message, "Guided plan")
+                }
+                validation.warnings.forEach { message ->
+                    issues += warning("Guided plan: $message", message, "Guided plan")
+                }
+                checkGuidedTracker(snapshot, document, issues)
+            }
+        }
+
         // Availability.
         snapshot.profile?.let { profile ->
             val weeklySum = snapshot.weeklyAvailability.sumOf { it.regularHours }
@@ -313,6 +352,54 @@ object IntegrityChecker {
         }
 
         return issues
+    }
+
+    private fun checkGuidedTracker(
+        snapshot: ProjectSnapshot,
+        document: com.preppilot.app.domain.aiplan.GuidedPlanDocument,
+        issues: MutableList<IntegrityIssue>,
+    ) {
+        val planDayNumbers = document.days.map { it.day }.toSet()
+        val totalDays = document.days.size.takeIf { it > 0 } ?: document.plan.totalDays
+        val validDay: (Int) -> Boolean = { day ->
+            if (planDayNumbers.isNotEmpty()) day in planDayNumbers else day in 1..totalDays
+        }
+        snapshot.guidedDayProgress.forEach { row ->
+            if (!validDay(row.dayNumber)) {
+                issues += warning(
+                    "Guided tracker: day outside plan",
+                    "Day ${row.dayNumber} progress does not match any day in the guided plan.",
+                    "Guided plan",
+                )
+            }
+        }
+        val cycleIndices = document.revisionCycle.indices.toSet()
+        snapshot.guidedRevisionCompletions.forEach { row ->
+            if (!validDay(row.sourceDayNumber)) {
+                issues += warning(
+                    "Guided tracker: revision source day missing",
+                    "Revision completion for day ${row.sourceDayNumber} references a day that is not in the guided plan.",
+                    "Guided plan",
+                )
+            }
+            if (row.cycleIndex !in cycleIndices) {
+                issues += warning(
+                    "Guided tracker: revision cycle missing",
+                    "Revision completion for day ${row.sourceDayNumber} references cycle ${row.cycleIndex}, which is not in the guided plan.",
+                    "Guided plan",
+                )
+            }
+        }
+        val plannedMockNumbers = document.mocks.map { it.number }.toSet()
+        snapshot.guidedMockResults.forEach { row ->
+            if (row.mockNumber !in plannedMockNumbers) {
+                issues += warning(
+                    "Guided tracker: mock not in plan",
+                    "Mock result ${row.mockNumber} does not match any planned mock.",
+                    "Guided plan",
+                )
+            }
+        }
     }
 
     private fun error(title: String, detail: String, category: String) =

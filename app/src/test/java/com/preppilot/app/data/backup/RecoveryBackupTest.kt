@@ -18,8 +18,8 @@ import org.junit.Test
 class RecoveryBackupTest {
 
     @Test
-    fun backupVersionIsThree() {
-        assertEquals(3, BackupManager.VERSION)
+    fun backupVersionIsFour() {
+        assertEquals(5, BackupManager.VERSION)
     }
 
     @Test

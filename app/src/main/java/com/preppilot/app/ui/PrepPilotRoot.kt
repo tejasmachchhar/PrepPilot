@@ -46,6 +46,10 @@ import com.preppilot.app.ui.viewModelFactory
 import com.preppilot.app.ui.screens.AvailabilityScreen
 import com.preppilot.app.ui.screens.BackupScreen
 import com.preppilot.app.ui.screens.HomeScreen
+import com.preppilot.app.ui.screens.GuidedPlanIntakeScreen
+import com.preppilot.app.ui.screens.GuidedPlanIntakeViewModel
+import com.preppilot.app.ui.screens.GuidedPlanScreen
+import com.preppilot.app.ui.screens.GuidedTrackerScreen
 import com.preppilot.app.ui.screens.InsightsScreen
 import com.preppilot.app.ui.screens.IntegrityScreen
 import com.preppilot.app.ui.screens.PlannerScreen
@@ -79,6 +83,7 @@ fun PrepPilotRoot(appVm: AppViewModel) {
     var wizardProjectId by rememberSaveable { mutableLongStateOf(0L) }
     var wizardStep by rememberSaveable { mutableIntStateOf(1) }
     var showStandaloneBackup by rememberSaveable { mutableStateOf(false) }
+    var showGuidedPlan by rememberSaveable { mutableStateOf(false) }
     /** Import/wizard flows can finish before the NavHost exists. */
     var pendingDestination by rememberSaveable { mutableStateOf<String?>(null) }
     /** Project created from Welcome so the AI reply has somewhere to land. */
@@ -123,6 +128,7 @@ fun PrepPilotRoot(appVm: AppViewModel) {
             WelcomeScreen(
                 onStartSetup = openNewProject,
                 onRestoreBackup = { showStandaloneBackup = true },
+                onCreateAiPlan = { showGuidedPlan = true },
                 onImportWithAi = { examName, examDate ->
                     val today = Dates.today()
                     val name = examName.trim().ifBlank { "My exam" }
@@ -156,6 +162,27 @@ fun PrepPilotRoot(appVm: AppViewModel) {
             BackupScreen(
                 appVm = appVm,
                 onBack = { showStandaloneBackup = false },
+            )
+        }
+
+        if (showGuidedPlan) {
+            val guidedPlanVm: GuidedPlanIntakeViewModel = viewModel(
+                key = "guided-plan-intake",
+                factory = viewModelFactory {
+                    GuidedPlanIntakeViewModel(
+                        store = appVm.guidedPlanIntakeStore,
+                        importer = appVm.repository,
+                    )
+                },
+            )
+            GuidedPlanIntakeScreen(
+                vm = guidedPlanVm,
+                onBack = { showGuidedPlan = false },
+                onImported = { projectId ->
+                    showGuidedPlan = false
+                    appVm.selectProject(projectId)
+                    pendingDestination = "guided-plan?imported=true"
+                },
             )
         }
 
@@ -273,6 +300,8 @@ private fun MainScaffold(
                         onAddMaterials = {
                             nav.navigate("import/$id?mode=MATERIALS_ONLY&sessionId=-1")
                         },
+                        onOpenGuidedPlan = { nav.navigate("guided-plan") },
+                        onOpenGuidedTracker = { nav.navigate("guided-tracker") },
                     )
                 }
             }
@@ -380,6 +409,36 @@ private fun MainScaffold(
                         appVm = appVm,
                         projectId = id,
                         onBack = { nav.popBackStack() },
+                    )
+                }
+            }
+            composable(
+                route = "guided-plan?imported={imported}",
+                arguments = listOf(
+                    navArgument("imported") {
+                        type = NavType.BoolType
+                        defaultValue = false
+                    },
+                ),
+            ) { entry ->
+                val justImported = entry.arguments?.getBoolean("imported") == true
+                ProjectGate(projectId) { id ->
+                    GuidedPlanScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        onBack = { nav.popBackStack() },
+                        justImported = justImported,
+                        onOpenTracker = { nav.navigate("guided-tracker") },
+                    )
+                }
+            }
+            composable("guided-tracker") {
+                ProjectGate(projectId) { id ->
+                    GuidedTrackerScreen(
+                        appVm = appVm,
+                        projectId = id,
+                        onBack = { nav.popBackStack() },
+                        onOpenPlan = { nav.navigate("guided-plan") },
                     )
                 }
             }

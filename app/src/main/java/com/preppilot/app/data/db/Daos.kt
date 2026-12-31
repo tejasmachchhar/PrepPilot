@@ -706,3 +706,78 @@ interface ImportSessionDao {
     @Query("DELETE FROM import_sessions WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
+
+@Dao
+interface GuidedPlanDao {
+    @Query("SELECT * FROM guided_plans WHERE projectId = :projectId ORDER BY id DESC LIMIT 1")
+    fun observeGuidedPlan(projectId: Long): Flow<GuidedPlanEntity?>
+
+    @Query("SELECT * FROM guided_plans WHERE projectId = :projectId ORDER BY id DESC LIMIT 1")
+    suspend fun getGuidedPlan(projectId: Long): GuidedPlanEntity?
+
+    @Query("SELECT * FROM guided_plans WHERE fingerprint = :fingerprint LIMIT 1")
+    suspend fun getByFingerprint(fingerprint: String): GuidedPlanEntity?
+
+    @Query("SELECT * FROM guided_plans ORDER BY id ASC")
+    suspend fun getAll(): List<GuidedPlanEntity>
+
+    @Insert
+    suspend fun insert(plan: GuidedPlanEntity): Long
+
+    @Update
+    suspend fun update(plan: GuidedPlanEntity)
+
+    @Query("DELETE FROM guided_plans WHERE projectId = :projectId")
+    suspend fun deleteByProject(projectId: Long)
+}
+
+@Dao
+interface GuidedTrackerDao {
+    @Query("SELECT * FROM guided_day_progress WHERE projectId = :projectId ORDER BY dayNumber ASC")
+    fun observeDayProgress(projectId: Long): Flow<List<GuidedDayProgressEntity>>
+
+    @Query("SELECT * FROM guided_day_progress WHERE projectId = :projectId ORDER BY dayNumber ASC")
+    suspend fun getDayProgress(projectId: Long): List<GuidedDayProgressEntity>
+
+    @Query("SELECT * FROM guided_day_progress WHERE projectId = :projectId AND dayNumber = :dayNumber LIMIT 1")
+    suspend fun getDayProgressFor(projectId: Long, dayNumber: Int): GuidedDayProgressEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDayProgress(row: GuidedDayProgressEntity): Long
+
+    @Query("DELETE FROM guided_day_progress WHERE projectId = :projectId AND dayNumber = :dayNumber")
+    suspend fun deleteDayProgress(projectId: Long, dayNumber: Int)
+
+    @Query("SELECT * FROM guided_revision_completions WHERE projectId = :projectId ORDER BY sourceDayNumber ASC, cycleIndex ASC")
+    fun observeRevisionCompletions(projectId: Long): Flow<List<GuidedRevisionCompletionEntity>>
+
+    @Query("SELECT * FROM guided_revision_completions WHERE projectId = :projectId ORDER BY sourceDayNumber ASC, cycleIndex ASC")
+    suspend fun getRevisionCompletions(projectId: Long): List<GuidedRevisionCompletionEntity>
+
+    @Query("SELECT * FROM guided_revision_completions WHERE projectId = :projectId AND sourceDayNumber = :sourceDayNumber AND cycleIndex = :cycleIndex LIMIT 1")
+    suspend fun getRevisionCompletion(projectId: Long, sourceDayNumber: Int, cycleIndex: Int): GuidedRevisionCompletionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRevisionCompletion(row: GuidedRevisionCompletionEntity): Long
+
+    @Query("DELETE FROM guided_revision_completions WHERE projectId = :projectId AND sourceDayNumber = :sourceDayNumber AND cycleIndex = :cycleIndex")
+    suspend fun deleteRevisionCompletion(projectId: Long, sourceDayNumber: Int, cycleIndex: Int)
+
+    @Query("DELETE FROM guided_revision_completions WHERE projectId = :projectId AND sourceDayNumber = :sourceDayNumber")
+    suspend fun deleteRevisionCompletionsForDay(projectId: Long, sourceDayNumber: Int)
+
+    @Query("SELECT * FROM guided_mock_results WHERE projectId = :projectId ORDER BY mockNumber ASC")
+    fun observeMockResults(projectId: Long): Flow<List<GuidedMockResultEntity>>
+
+    @Query("SELECT * FROM guided_mock_results WHERE projectId = :projectId ORDER BY mockNumber ASC")
+    suspend fun getMockResults(projectId: Long): List<GuidedMockResultEntity>
+
+    @Query("SELECT * FROM guided_mock_results WHERE projectId = :projectId AND mockNumber = :mockNumber LIMIT 1")
+    suspend fun getMockResult(projectId: Long, mockNumber: Int): GuidedMockResultEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMockResult(row: GuidedMockResultEntity): Long
+
+    @Query("DELETE FROM guided_mock_results WHERE projectId = :projectId AND mockNumber = :mockNumber")
+    suspend fun deleteMockResult(projectId: Long, mockNumber: Int)
+}

@@ -53,7 +53,7 @@ class ImportMigrationTest {
         val database = db!!.openHelper.writableDatabase
         // A v5 file is migrated through every later step, so this tracks the
         // current schema version rather than the 5 → 6 hop alone.
-        assertEquals(7, database.version)
+        assertEquals(9, database.version)
 
         val project = db!!.projectDao().getById(1)
         assertNotNull(project)

@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.preppilot.app.PrepPilotApp
 import com.preppilot.app.data.db.AppSettingsEntity
 import com.preppilot.app.data.db.ProjectEntity
+import com.preppilot.app.data.prefs.GuidedPlanDraftStore
 import com.preppilot.app.data.prefs.TimerStore
 import com.preppilot.app.data.repo.PrepRepository
 import com.preppilot.app.domain.ThemeMode
@@ -22,6 +23,8 @@ import kotlinx.coroutines.launch
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     val repository: PrepRepository = (application as PrepPilotApp).container.repository
     val timerStore: TimerStore = (application as PrepPilotApp).container.timerStore
+    val guidedPlanIntakeStore: GuidedPlanDraftStore =
+        (application as PrepPilotApp).container.guidedPlanIntakeStore
 
     val projects: StateFlow<List<ProjectEntity>> = repository.projects
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())

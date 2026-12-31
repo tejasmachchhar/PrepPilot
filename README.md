@@ -64,7 +64,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 Signed release builds are published through
 [GitHub Releases](https://github.com/tejasmachchhar/PrepPilot/releases). Download
-`PrepPilot-v1.0.0-signed.apk` and verify the matching `.sha256` file. The APK is
+`PrepPilot-v1.1.0-signed.apk` and verify the matching `.sha256` file. The APK is
 signed with the PrepPilot production release key (certificate SHA-256
 `23:1D:5B:5C:D5:D8:D3:C3:32:D0:8A:DC:FA:A5:65:3F:FE:E1:31:89:B6:37:3F:0B:CA:A0:1D:5A:9C:08:80:0F`).
 
@@ -317,6 +317,6 @@ adb shell am instrument ...         OK (49 tests)
 apksigner verify --print-certs      Valid v2 signature, CN=PrepPilot release certificate
 ```
 
-The release APK is built and signed in GitHub Actions on tag `v1.0.0`. See
+The release APK is built and signed in GitHub Actions on tag `v1.1.0`. See
 `docs/RELEASE_1.0.0_VALIDATION.md` for the full evidence and
 `docs/RELEASE_CHECKLIST.md` for manual verification steps on a physical device.

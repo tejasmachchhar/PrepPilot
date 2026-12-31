@@ -4,6 +4,51 @@ All notable changes to PrepPilot are documented in this file. The project follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style and uses the version
 in `app/build.gradle.kts` (`versionName`).
 
+## [1.1.0] - 2026-12-31
+
+Guided AI Plan import, plan viewer and interactive day-by-day tracker.
+
+### Added
+
+- Guided AI plan import flow: intake form, versioned prompt copy
+  (`guided-plan-v1`, schema/version 1), AI reply paste with checklist-aware
+  parsing, validation, editable review and transactional import of a guided
+  plan into a project.
+- Read-only guided plan viewer reachable from Home and after import, with
+  exam pattern, parts/marking scheme, day-by-day schedule, revision cycle,
+  checklist and mock schedule.
+- Guided day-by-day tracker with injected today date: today card, all-days
+  navigation, row-level technical/Part A manual ticks, checklist items, lazy
+  one-time syllabus topic resolution for practice logging, manual practice
+  session logging into the existing session log (with client-id deduplication),
+  revision cycle tasks with done/skip/undo and practice launch, MCQ progress
+  and mock result tracking.
+- Pure guided tracker and mock scoring domain engines
+  (`GuidedPlanTracker`, `GuidedMockScoring`) supporting counts or manual marks
+  modes, part-wise qualifying/target thresholds, and linked `MockTest` creation
+  in counts mode while keeping manual results tracker-only.
+- Room schema version 9 with guided plan and tracker tables (migration 8 → 9),
+  backup format v5 with tracker export/restore and v4 fallback warnings,
+  dangling-reference cleanup, and integrity checks for guided tracker data.
+
+### Changed
+
+- Home shows a guided plan card with primary “Open tracker” and secondary
+  “View full plan” actions; the guided plan screen has a shortcut to today’s
+  tracker.
+- Logging guided practice sessions never ticks tasks automatically; manual
+  ticks stay explicit and session counts are shown alongside.
+- Backup format bumped to v5; older v4 backups restore with empty tracker
+  progress and a warning.
+
+### Testing
+
+- Added JVM tests for guided plan parsing/validation, prompt building, tracker
+  state, mock scoring, backup codecs, integrity checks and tracker ViewModel.
+- Added instrumentation tests for guided plan import, migration 8 → 9,
+  tracker repository operations, backup v5/v4/dangling cleanup and tracker
+  Compose flow.
+
 ## [1.0.0] - 2026-12-23
 
 First production release, distributed as a signed APK on GitHub Releases.
@@ -97,4 +142,5 @@ Release APKs are signed with the PrepPilot production key (certificate SHA-256
 They cannot be installed over a debug-signed build; export a JSON backup, uninstall
 the old build, install the release APK and restore. See `docs/RELEASE_CHECKLIST.md`.
 
+[1.1.0]: https://github.com/tejasmachchhar/PrepPilot/releases/tag/v1.1.0
 [1.0.0]: https://github.com/tejasmachchhar/PrepPilot/releases/tag/v1.0.0

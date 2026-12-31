@@ -3,6 +3,7 @@ package com.preppilot.app
 import android.app.Application
 import com.preppilot.app.data.db.PrepDatabase
 import com.preppilot.app.data.prefs.AppPreferences
+import com.preppilot.app.data.prefs.GuidedPlanIntakeStore
 import com.preppilot.app.data.prefs.TimerStore
 import com.preppilot.app.data.repo.PrepRepository
 import com.preppilot.app.notifications.ReminderScheduler
@@ -16,6 +17,7 @@ class AppContainer(context: android.content.Context) {
     val database: PrepDatabase = PrepDatabase.build(context.applicationContext)
     val preferences = AppPreferences(context.applicationContext)
     val timerStore = TimerStore(context.applicationContext)
+    val guidedPlanIntakeStore = GuidedPlanIntakeStore(context.applicationContext)
     val repository = PrepRepository(context.applicationContext, database, preferences)
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 }

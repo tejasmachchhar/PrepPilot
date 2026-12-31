@@ -7,6 +7,10 @@ import com.preppilot.app.data.db.DailyAvailabilityOverrideEntity
 import com.preppilot.app.data.db.DailyPlanBlockEntity
 import com.preppilot.app.data.db.ErrorLogEntity
 import com.preppilot.app.data.db.ExamPhaseEntity
+import com.preppilot.app.data.db.GuidedDayProgressEntity
+import com.preppilot.app.data.db.GuidedMockResultEntity
+import com.preppilot.app.data.db.GuidedPlanEntity
+import com.preppilot.app.data.db.GuidedRevisionCompletionEntity
 import com.preppilot.app.data.db.MasteryStepEntity
 import com.preppilot.app.data.db.MasteryTemplateEntity
 import com.preppilot.app.data.db.MockSectionScoreEntity
@@ -57,6 +61,10 @@ data class ProjectSnapshot(
     val syllabusImports: List<com.preppilot.app.data.db.SyllabusImportEntity> = emptyList(),
     val reviews: List<WeeklyReviewEntity> = emptyList(),
     val shieldEvents: List<RecoveryShieldEventEntity> = emptyList(),
+    val guidedPlan: GuidedPlanEntity? = null,
+    val guidedDayProgress: List<GuidedDayProgressEntity> = emptyList(),
+    val guidedRevisionCompletions: List<GuidedRevisionCompletionEntity> = emptyList(),
+    val guidedMockResults: List<GuidedMockResultEntity> = emptyList(),
     val settings: AppSettingsEntity = AppSettingsEntity(),
     val syncMetadata: SyncMetadataEntity? = null,
     val loaded: Boolean = true,

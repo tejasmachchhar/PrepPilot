@@ -8,6 +8,10 @@ import com.preppilot.app.data.db.DailyAvailabilityOverrideEntity
 import com.preppilot.app.data.db.DailyPlanBlockEntity
 import com.preppilot.app.data.db.ErrorLogEntity
 import com.preppilot.app.data.db.ExamPhaseEntity
+import com.preppilot.app.data.db.GuidedDayProgressEntity
+import com.preppilot.app.data.db.GuidedMockResultEntity
+import com.preppilot.app.data.db.GuidedPlanEntity
+import com.preppilot.app.data.db.GuidedRevisionCompletionEntity
 import com.preppilot.app.data.db.MasteryStepEntity
 import com.preppilot.app.data.db.MasteryTemplateEntity
 import com.preppilot.app.data.db.MockSectionScoreEntity
@@ -56,7 +60,7 @@ data class RestoreResult(
 object BackupManager {
 
     const val FORMAT = "preppilot-backup"
-    const val VERSION = 3
+    const val VERSION = 5
     const val APP = "PrepPilot Android 1.0.0"
 
     suspend fun exportJson(db: PrepDatabase): String {
@@ -92,6 +96,10 @@ object BackupManager {
         data.put("syncMetadata", JSONArray().apply { dao.syncMetadata().forEach { put(it.toJson()) } })
         data.put("weeklyReviews", JSONArray().apply { dao.weeklyReviews().forEach { put(it.toJson()) } })
         data.put("recoveryShields", JSONArray().apply { dao.recoveryShields().forEach { put(it.toJson()) } })
+        data.put("guidedPlans", JSONArray().apply { dao.guidedPlans().forEach { put(it.toJson()) } })
+        data.put("guidedDayProgress", JSONArray().apply { dao.guidedDayProgress().forEach { put(it.toJson()) } })
+        data.put("guidedRevisionCompletions", JSONArray().apply { dao.guidedRevisionCompletions().forEach { put(it.toJson()) } })
+        data.put("guidedMockResults", JSONArray().apply { dao.guidedMockResults().forEach { put(it.toJson()) } })
 
         val root = JSONObject()
         root.put("format", FORMAT)
@@ -117,6 +125,12 @@ object BackupManager {
         val warnings = mutableListOf<String>()
         if (version < 3) {
             warnings += "This backup predates weekly recovery; recovery history is empty and existing projects start with the window off."
+        }
+        if (version < 4) {
+            warnings += "This backup predates guided AI plans; guided plans are empty."
+        }
+        if (version < 5) {
+            warnings += "This backup predates guided plan tracking; tracker progress is empty and guided mock results are empty."
         }
 
         val projects = data.array("projects").map { it.toProject() }
@@ -149,6 +163,10 @@ object BackupManager {
         val sync = data.array("syncMetadata").map { it.toSync() }
         val reviews = data.array("weeklyReviews").map { it.toWeeklyReview() }
         val shields = data.array("recoveryShields").map { it.toRecoveryShield() }
+        val guidedPlans = data.array("guidedPlans").map { it.toGuidedPlan() }
+        val dayProgress = data.array("guidedDayProgress").map { it.toGuidedDayProgress() }
+        val revisionCompletions = data.array("guidedRevisionCompletions").map { it.toGuidedRevisionCompletion() }
+        val guidedMockResults = data.array("guidedMockResults").map { it.toGuidedMockResult() }
 
         if (projects.isEmpty()) {
             throw IllegalArgumentException("Backup has no projects. Restore was cancelled.")
@@ -188,12 +206,37 @@ object BackupManager {
         val cleanErrors = errors.filter { it.projectId in projectIds }
         val cleanReviews = reviews.filter { it.projectId in projectIds }
         val cleanShields = shields.filter { it.projectId in projectIds }
+        val cleanGuidedPlans = guidedPlans.filter { it.projectId in projectIds }
+        val cleanDayProgress = dayProgress.filter { it.projectId in projectIds }
+        val cleanRevisionCompletions = revisionCompletions.filter { it.projectId in projectIds }
+        val projectMockResults = guidedMockResults.filter { it.projectId in projectIds }
+        var danglingLinkedMocks = 0
+        val cleanGuidedMockResults = projectMockResults.map { result ->
+            if (result.linkedMockId != null && result.linkedMockId !in mockIds) {
+                danglingLinkedMocks++
+                result.copy(linkedMockId = null)
+            } else {
+                result
+            }
+        }
 
         if (cleanSessions.size != sessions.size) {
             warnings += "${sessions.size - cleanSessions.size} session(s) referenced missing projects and were skipped."
         }
         if (cleanTopics.size != topics.size) {
             warnings += "${topics.size - cleanTopics.size} topic(s) referenced missing subjects and were skipped."
+        }
+        if (cleanDayProgress.size != dayProgress.size) {
+            warnings += "${dayProgress.size - cleanDayProgress.size} guided day progress row(s) referenced missing projects and were skipped."
+        }
+        if (cleanRevisionCompletions.size != revisionCompletions.size) {
+            warnings += "${revisionCompletions.size - cleanRevisionCompletions.size} guided revision completion(s) referenced missing projects and were skipped."
+        }
+        if (cleanGuidedMockResults.size != guidedMockResults.size) {
+            warnings += "${guidedMockResults.size - cleanGuidedMockResults.size} guided mock result(s) referenced missing projects and were skipped."
+        }
+        if (danglingLinkedMocks > 0) {
+            warnings += "$danglingLinkedMocks guided mock result(s) referenced a missing mock and were unlinked."
         }
 
         db.withTransaction {
@@ -205,6 +248,10 @@ object BackupManager {
             dao.clearMocks()
             dao.clearSessions()
             dao.clearShieldEvents()
+            dao.clearGuidedPlans()
+            dao.clearGuidedDayProgress()
+            dao.clearGuidedRevisionCompletions()
+            dao.clearGuidedMockResults()
             dao.clearWeeklyReviews()
             dao.clearBlocks()
             dao.clearAllocations()
@@ -260,6 +307,10 @@ object BackupManager {
             dao.putSyncMetadata(sync)
             dao.putWeeklyReviews(cleanReviews)
             dao.putRecoveryShields(cleanShields)
+            dao.putGuidedPlans(cleanGuidedPlans)
+            dao.putGuidedDayProgress(cleanDayProgress)
+            dao.putGuidedRevisionCompletions(cleanRevisionCompletions)
+            dao.putGuidedMockResults(cleanGuidedMockResults)
         }
 
         return RestoreResult(projects = projects.size, sessions = cleanSessions.size, warnings = warnings)
@@ -769,6 +820,7 @@ object BackupManager {
 
     private fun JSONObject.toMock() = MockTestEntity(
         id = optLong("id"), projectId = optLong("projectId"), phaseId = nullableLong("phaseId"),
+        importedKey = nullableString("importedKey"),
         name = optString("name"), date = optString("date"), testType = optString("testType", "Full mock"),
         totalQuestions = optInt("totalQuestions"), correct = optInt("correct"), incorrect = optInt("incorrect"),
         unattempted = optInt("unattempted"), maxMarks = optDouble("maxMarks"),
@@ -885,6 +937,72 @@ object BackupManager {
         cloudEnabled = optBoolean("cloudEnabled"), state = optString("state", "LOCAL_ONLY"),
     )
 
+    private fun GuidedPlanEntity.toJson() = JSONObject().apply {
+        put("id", id); put("projectId", projectId); put("schemaVersion", schemaVersion)
+        put("fingerprint", fingerprint); put("documentJson", documentJson)
+        put("warningsJson", warningsJson); putNullable("sourceFormat", sourceFormat)
+        putNullable("promptTemplateId", promptTemplateId)
+        putNullable("promptTemplateVersion", promptTemplateVersion)
+        put("sourceReply", sourceReply); put("createdAt", createdAt); put("updatedAt", updatedAt)
+    }
+
+    private fun JSONObject.toGuidedPlan() = GuidedPlanEntity(
+        id = optLong("id"), projectId = optLong("projectId"),
+        schemaVersion = optInt("schemaVersion", 1), fingerprint = optString("fingerprint"),
+        documentJson = optString("documentJson"), warningsJson = optString("warningsJson", "[]"),
+        sourceFormat = nullableString("sourceFormat"),
+        promptTemplateId = nullableString("promptTemplateId"),
+        promptTemplateVersion = nullableInt("promptTemplateVersion"),
+        sourceReply = optString("sourceReply"), createdAt = optLong("createdAt"),
+        updatedAt = optLong("updatedAt"),
+    )
+
+    private fun GuidedDayProgressEntity.toJson() = JSONObject().apply {
+        put("id", id); put("projectId", projectId); put("dayNumber", dayNumber)
+        put("technicalDone", technicalDone); putNullable("technicalDoneOn", technicalDoneOn)
+        put("partADone", partADone); putNullable("partADoneOn", partADoneOn)
+        put("checklistJson", checklistJson); put("updatedAt", updatedAt)
+    }
+
+    private fun JSONObject.toGuidedDayProgress() = GuidedDayProgressEntity(
+        id = optLong("id"), projectId = optLong("projectId"), dayNumber = optInt("dayNumber"),
+        technicalDone = optBoolean("technicalDone", false),
+        technicalDoneOn = nullableString("technicalDoneOn"),
+        partADone = optBoolean("partADone", false),
+        partADoneOn = nullableString("partADoneOn"),
+        checklistJson = optString("checklistJson", "[]"), updatedAt = optLong("updatedAt"),
+    )
+
+    private fun GuidedRevisionCompletionEntity.toJson() = JSONObject().apply {
+        put("id", id); put("projectId", projectId); put("sourceDayNumber", sourceDayNumber)
+        put("cycleIndex", cycleIndex); put("status", status)
+        putNullable("completedOn", completedOn); put("updatedAt", updatedAt)
+    }
+
+    private fun JSONObject.toGuidedRevisionCompletion() = GuidedRevisionCompletionEntity(
+        id = optLong("id"), projectId = optLong("projectId"),
+        sourceDayNumber = optInt("sourceDayNumber"), cycleIndex = optInt("cycleIndex"),
+        status = optString("status"), completedOn = nullableString("completedOn"),
+        updatedAt = optLong("updatedAt"),
+    )
+
+    private fun GuidedMockResultEntity.toJson() = JSONObject().apply {
+        put("id", id); put("projectId", projectId); put("mockNumber", mockNumber)
+        put("scoresJson", scoresJson); putNullable("partAMarks", partAMarks)
+        putNullable("partBMarks", partBMarks); putNullable("totalMarks", totalMarks)
+        put("takenOn", takenOn); put("notes", notes); putNullable("linkedMockId", linkedMockId)
+        put("createdAt", createdAt); put("updatedAt", updatedAt)
+    }
+
+    private fun JSONObject.toGuidedMockResult() = GuidedMockResultEntity(
+        id = optLong("id"), projectId = optLong("projectId"), mockNumber = optInt("mockNumber"),
+        scoresJson = optString("scoresJson", "[]"), partAMarks = nullableDouble("partAMarks"),
+        partBMarks = nullableDouble("partBMarks"), totalMarks = nullableDouble("totalMarks"),
+        takenOn = optString("takenOn"), notes = optString("notes"),
+        linkedMockId = nullableLong("linkedMockId"), createdAt = optLong("createdAt"),
+        updatedAt = optLong("updatedAt"),
+    )
+
     private fun JSONObject.nullableString(key: String): String? =
         if (has(key) && !isNull(key)) optString(key) else null
 
@@ -917,4 +1035,12 @@ object BackupManager {
     internal fun decodeWeeklyReview(json: JSONObject): WeeklyReviewEntity = json.toWeeklyReview()
     internal fun encodeShieldEvent(event: RecoveryShieldEventEntity): JSONObject = event.toJson()
     internal fun decodeShieldEvent(json: JSONObject): RecoveryShieldEventEntity = json.toRecoveryShield()
+    internal fun encodeGuidedPlan(plan: GuidedPlanEntity): JSONObject = plan.toJson()
+    internal fun decodeGuidedPlan(json: JSONObject): GuidedPlanEntity = json.toGuidedPlan()
+    internal fun encodeGuidedDayProgress(row: GuidedDayProgressEntity): JSONObject = row.toJson()
+    internal fun decodeGuidedDayProgress(json: JSONObject): GuidedDayProgressEntity = json.toGuidedDayProgress()
+    internal fun encodeGuidedRevisionCompletion(row: GuidedRevisionCompletionEntity): JSONObject = row.toJson()
+    internal fun decodeGuidedRevisionCompletion(json: JSONObject): GuidedRevisionCompletionEntity = json.toGuidedRevisionCompletion()
+    internal fun encodeGuidedMockResult(row: GuidedMockResultEntity): JSONObject = row.toJson()
+    internal fun decodeGuidedMockResult(json: JSONObject): GuidedMockResultEntity = json.toGuidedMockResult()
 }
